@@ -117,6 +117,21 @@ class SampleWebTest(WebTestCase):
         self.assertIn("json", headers["content-type"])
         self.assertEqual(json.loads(text.decode("utf-8"))["name"], got["name"])
 
+    def test_the_info_counts_the_pictures_kept_on_its_own(self):
+        info = json.loads(self.req("GET", "/api/info", cookie=self.cookie)[2].decode("utf-8"))
+        self.assertIsNone(info["auto_samples"])                    # switched off
+        auto = Samples(os.path.join(self.dir, "auto"))
+        auto.save(b"x", {}, now=NOW)
+        self.server.shutdown()
+        self.server.server_close()
+        ctx = web.Context(self.shared, self.auth, self.store, Config(self.config_path), name="testcam",
+                          samples=self.samples, auto_samples=auto)
+        self.server = web.serve(ctx, 0, "127.0.0.1")
+        self.port = self.server.server_address[1]
+        cookie = self.login()
+        info = json.loads(self.req("GET", "/api/info", cookie=cookie)[2].decode("utf-8"))
+        self.assertEqual(info["auto_samples"], 1)
+
     def test_the_list_and_the_info_count_them(self):
         self.main_loop()
         self.req("POST", "/api/sample", {}, cookie=self.cookie)
@@ -226,6 +241,57 @@ class SampleLoopTest(unittest.TestCase):
         backend = CountingBackend([(np.zeros((48, 64, 3), np.uint8), (0.5, 0.5), (0.4, 0.4, 0.6, 0.6))], work=0.01)
         self.run_loop(backend, 30, samples=self.samples)     # 0.3 s: time for three pictures 20 ms apart
         self.assertEqual(self.samples.count(), 3)
+
+    # ---- the camera keeps pictures of doubtful looks on its own ----
+
+    def doubtful_backend(self, frames_needed=30, **attrs):
+        from test_app import CountingBackend
+
+        class Unsure(CountingBackend):
+            weak = [("cat", 0.2, (0.1, 0.1, 0.3, 0.3))]
+            animals = []
+            last_detections = []
+            fresh = True
+        for key, value in attrs.items():
+            setattr(Unsure, key, value)
+        return Unsure([(np.zeros((48, 64, 3), np.uint8), None, None)], work=0.01)
+
+    def auto_loop(self, backend, frames=30, every=0.1):
+        auto = Samples(os.path.join(self.dir, "samples", "auto"), keep=50)
+        app.run(backend, self.tracker, self.store, self.shared, "", set(),
+                stop=lambda: backend.reads >= frames, samples=None, auto_samples=auto, auto_every=every)
+        return auto
+
+    @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
+    def test_a_look_that_found_no_cat_but_a_doubtful_one_is_kept_now_and_then(self):
+        auto = self.auto_loop(self.doubtful_backend())           # 0.3 s of looks, one picture every 0.1 s at most
+        self.assertGreaterEqual(auto.count(), 2)
+        self.assertLessEqual(auto.count(), 4)
+        with open(auto.path(auto.latest(1)[0] + ".json"), encoding="utf-8") as f:
+            info = json.load(f)
+        self.assertEqual(info["weak"][0][1], 0.2)
+        self.assertIn("doubtful", info["why"])
+
+    @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
+    def test_another_animal_instead_of_a_cat_is_kept_too(self):
+        backend = self.doubtful_backend(weak=[], animals=[("dog", 0.5, (0.2, 0.2, 0.4, 0.4))])
+        self.assertGreaterEqual(self.auto_loop(backend).count(), 1)
+
+    @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
+    def test_nothing_is_kept_when_the_cat_was_found_or_nothing_was_doubtful(self):
+        from test_app import CountingBackend
+
+        class Sure(CountingBackend):
+            weak = [("cat", 0.2, (0.5, 0.5, 0.6, 0.6))]
+            animals = []
+        sure = Sure([(np.zeros((48, 64, 3), np.uint8), (0.5, 0.5), (0.4, 0.4, 0.6, 0.6))], work=0.01)
+        self.assertEqual(self.auto_loop(sure).count(), 0)
+        quiet = self.doubtful_backend(weak=[], animals=[])
+        self.assertEqual(self.auto_loop(quiet).count(), 0)
+
+    @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
+    def test_a_picture_between_two_looks_is_not_a_new_doubt(self):
+        self.assertEqual(self.auto_loop(self.doubtful_backend(fresh=False)).count(), 0)
 
     def test_without_samples_a_request_is_left_alone(self):
         self.shared._sample_request = True

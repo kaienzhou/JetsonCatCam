@@ -706,7 +706,7 @@
       this.load(card);
     },
     stop: function () { this.alive = false; },
-    debugCard: function (on, samples) {
+    debugCard: function (on, samples, autoSamples) {
       const state = h("span", {class: "muted"});
       const button = h("button", {class: "btn"});
       const show = function () {
@@ -758,6 +758,9 @@
         card.appendChild(h("div", {class: "row between"}, h("span", {text: "猫在动的时候：每半秒存一张，共 40 张"}), burst));
         card.appendChild(h("p", {class: "muted small", text: "会把当时的原始画面和模型的判断存在相机的 data/samples/ 里，用来分析为什么没认出来，也能用来训练只认你家猫的模型。只存在这台相机上，不会发到别处。"}));
       }
+      if (autoSamples !== null && autoSamples !== undefined) {
+        card.appendChild(h("p", {class: "muted small", text: "自动收集已打开：模型没认出猫、却看到了可疑的东西（有点像猫，或认成了别的动物）时，每 20 秒最多自动存一张到 data/samples/auto/，已存 " + autoSamples + " 张（最多 200 张，旧的自动删）。想关掉就把 config.json 里 samples.auto.enabled 改成 false。"}));
+      }
       return card;
     },
     load: async function (card) {
@@ -778,7 +781,7 @@
        kv("数据库", mb(info.storage.db_bytes)), kv("当前地址", location.origin)].forEach(function (row) {
         card.appendChild(row);
       });
-      view.appendChild(this.debugCard(info.debug, info.samples));
+      view.appendChild(this.debugCard(info.debug, info.samples, info.auto_samples));
       view.appendChild(h("div", {class: "card"}, h("h2", {text: "数据"}),
         h("div", {class: "row"}, h("a", {class: "btn", href: "/api/export.csv?days=3650",
           download: "catcam-events.csv", text: "导出全部记录（CSV）"}))));

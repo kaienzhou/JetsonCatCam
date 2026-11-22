@@ -123,7 +123,7 @@ def _tell_zones(backend, zones):
         set_zones(zones)
 
 
-def _keep_sample(samples, backend, tracker, frame):
+def _keep_sample(samples, backend, tracker, frame, why=None):
     """Save the camera picture as the detector got it, and what the detector made of it.
 
     Returns the sample's name, or "" if it could not be saved.
@@ -142,7 +142,10 @@ def _keep_sample(samples, backend, tracker, frame):
                 "zone": tracker.current, "zones": [z.to_json() for z in tracker.zones],
                 "detections": boxes(getattr(backend, "last_detections", None)),
                 "weak": boxes(getattr(backend, "weak", None)),
-                "window": getattr(backend, "window", None)}
+                "animals": boxes(getattr(backend, "animals", None)),
+                "window": getattr(backend, "window", None), "roi": getattr(backend, "roi", None)}
+        if why:
+            info["why"] = why
         describe = getattr(backend, "describe", None)
         if describe is not None:
             info["detector"] = describe()
@@ -154,9 +157,13 @@ def _keep_sample(samples, backend, tracker, frame):
 
 def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, max_fps=0,
         stop=lambda: False, keep_days=30, max_snap_bytes=500 * 1024 * 1024, display_width=0,
-        samples=None):
+        samples=None, auto_samples=None, auto_every=20.0):
     """Main loop. max_fps > 0 limits the loop rate (less heat and power draw);
     stop() is polled once per iteration (tests use it to end the loop).
+
+    auto_samples: where to keep, at most every auto_every seconds, the picture of a look that found no
+    cat but something that might have been one (a doubtful cat, another animal): those are the pictures
+    that show what the network does not recognise, for example a cat seen from behind.
 
     Pictures are only drawn and encoded while somebody watches (or when an event needs a
     snapshot): an unattended camera costs less power. They are shrunk to display_width
@@ -172,6 +179,7 @@ def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, 
     fps = 0.0
     avg_dt = 0.0  # moving average of the time between pictures (average the times, not the rates:
     min_dt = 1.0 / max_fps if max_fps else 0.0  # a picture that was already waiting would count as 1000 fps)
+    last_auto = -1e9
     cache = StateCache(store)
     next_purge = 0.0
     if debug:
@@ -215,6 +223,11 @@ def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, 
                 name = _keep_sample(samples, backend, tracker, frame)
                 if asked:
                     shared.set_sample_result(name)
+        if (auto_samples is not None and box is None and getattr(backend, "fresh", True)
+                and now - last_auto >= auto_every
+                and (getattr(backend, "weak", None) or getattr(backend, "animals", None))):
+            last_auto = now
+            _keep_sample(auto_samples, backend, tracker, frame, why="a doubtful cat or another animal, no cat")
 
         # between two detections (see detector.max_fps) the picture is new but the result is the
         # old one: counting it again would make one sighting look like several frames in a row
@@ -329,7 +342,10 @@ def main():
     samples_cfg = cfg.get("samples", {})
     samples = (Samples(os.path.join(data_dir, "samples"), keep=int(samples_cfg.get("keep", 300)))
                if samples_cfg.get("enabled", True) else None)
-    web.serve(web.Context(shared, auth, store, config, samples=samples), port)
+    auto_cfg = samples_cfg.get("auto", {})
+    auto_samples = (Samples(os.path.join(data_dir, "samples", "auto"), keep=int(auto_cfg.get("keep", 200)))
+                    if auto_cfg.get("enabled", False) else None)
+    web.serve(web.Context(shared, auth, store, config, samples=samples, auto_samples=auto_samples), port)
     print("catcam %s: web ui on port %d" % (__version__, port), flush=True)
     if auth.created:
         print("=" * 60)
@@ -353,7 +369,8 @@ def main():
             debug=debug, max_fps=cfg.get("max_fps", 0),
             keep_days=snap_cfg.get("keep_days", 30),
             max_snap_bytes=int(snap_cfg.get("max_mb", 500)) * 1024 * 1024,
-            display_width=camera_cfg.get("display_width", 640), samples=samples)
+            display_width=camera_cfg.get("display_width", 640), samples=samples,
+            auto_samples=auto_samples, auto_every=float(auto_cfg.get("every", 20)))
     finally:
         backend.close()
         store.close()

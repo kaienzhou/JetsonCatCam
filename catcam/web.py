@@ -207,12 +207,13 @@ class Shared(object):
 class Context(object):
     """Everything the request handlers need."""
 
-    def __init__(self, shared, auth, store, config, name=None, samples=None):
+    def __init__(self, shared, auth, store, config, name=None, samples=None, auto_samples=None):
         self.shared = shared
         self.auth = auth
         self.store = store
         self.config = config
         self.samples = samples
+        self.auto_samples = auto_samples  # pictures the camera kept on its own (see app.run)
         self.name = name or socket.gethostname()
         self.started = time.time()
 
@@ -378,7 +379,8 @@ def _make_handler(ctx):
             self._json(200, {"name": ctx.name, "version": __version__, "login": auth.enabled,
                              "uptime": round(time.time() - ctx.started), "now": time.time(),
                              "storage": store.stats(), "debug": shared.debug,
-                             "samples": ctx.samples.count() if ctx.samples else None})
+                             "samples": ctx.samples.count() if ctx.samples else None,
+                             "auto_samples": ctx.auto_samples.count() if ctx.auto_samples else None})
 
         def _samples(self):
             if not ctx.samples:
