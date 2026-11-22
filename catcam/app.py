@@ -155,9 +155,19 @@ def _keep_sample(samples, backend, tracker, frame, why=None):
         return ""
 
 
+def _doubt(backend, conf):
+    """Did the last look see something that might have been a cat? A cat the network was unsure about (at
+    least `conf` sure, and not as big as half the picture: that is a wall or a bowl right in front of the
+    lens), or another animal it may have taken for one."""
+    def area(box):
+        return (box[2] - box[0]) * (box[3] - box[1])
+    return (any(c >= conf and area(box) <= 0.5 for _, c, box in getattr(backend, "weak", None) or [])
+            or any(c >= max(conf, 0.25) and area(box) <= 0.5 for _, c, box in getattr(backend, "animals", None) or []))
+
+
 def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, max_fps=0,
         stop=lambda: False, keep_days=30, max_snap_bytes=500 * 1024 * 1024, display_width=0,
-        samples=None, auto_samples=None, auto_every=20.0):
+        samples=None, auto_samples=None, auto_every=20.0, auto_conf=0.15):
     """Main loop. max_fps > 0 limits the loop rate (less heat and power draw);
     stop() is polled once per iteration (tests use it to end the loop).
 
@@ -224,8 +234,7 @@ def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, 
                 if asked:
                     shared.set_sample_result(name)
         if (auto_samples is not None and box is None and getattr(backend, "fresh", True)
-                and now - last_auto >= auto_every
-                and (getattr(backend, "weak", None) or getattr(backend, "animals", None))):
+                and now - last_auto >= auto_every and _doubt(backend, auto_conf)):
             last_auto = now
             _keep_sample(auto_samples, backend, tracker, frame, why="a doubtful cat or another animal, no cat")
 
@@ -370,7 +379,8 @@ def main():
             keep_days=snap_cfg.get("keep_days", 30),
             max_snap_bytes=int(snap_cfg.get("max_mb", 500)) * 1024 * 1024,
             display_width=camera_cfg.get("display_width", 640), samples=samples,
-            auto_samples=auto_samples, auto_every=float(auto_cfg.get("every", 20)))
+            auto_samples=auto_samples, auto_every=float(auto_cfg.get("every", 20)),
+            auto_conf=float(auto_cfg.get("conf", 0.15)))
     finally:
         backend.close()
         store.close()

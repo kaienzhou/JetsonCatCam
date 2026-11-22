@@ -273,6 +273,15 @@ class SampleLoopTest(unittest.TestCase):
         self.assertIn("doubtful", info["why"])
 
     @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
+    def test_hardly_anything_and_things_as_big_as_the_picture_are_not_worth_keeping(self):
+        faint = self.doubtful_backend(weak=[("cat", 0.11, (0.1, 0.1, 0.3, 0.3))])       # below auto_conf
+        self.assertEqual(self.auto_loop(faint).count(), 0)
+        wall = self.doubtful_backend(weak=[("cat", 0.2, (0.0, 0.0, 0.8, 0.9))])         # a bowl in front of the lens
+        self.assertEqual(self.auto_loop(wall).count(), 0)
+        weak_animal = self.doubtful_backend(weak=[], animals=[("dog", 0.2, (0.2, 0.2, 0.4, 0.4))])  # animals need 0.25
+        self.assertEqual(self.auto_loop(weak_animal).count(), 0)
+
+    @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
     def test_another_animal_instead_of_a_cat_is_kept_too(self):
         backend = self.doubtful_backend(weak=[], animals=[("dog", 0.5, (0.2, 0.2, 0.4, 0.4))])
         self.assertGreaterEqual(self.auto_loop(backend).count(), 1)

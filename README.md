@@ -104,7 +104,7 @@ python3 -m unittest discover -s tests
 - `data_dir`：数据目录，默认 `data`，放历史库、事件照片和口令文件，见"数据放在哪"。
 - `auth`：`{"enabled": true, "code": ""}`。`code` 留空就用自动生成的随机口令，想用自己的口令就填在这里；`enabled` 设成 `false` 会关掉口令，只在完全信得过的网络里这么做。
 - `snapshots`：`{"enabled": true, "keep_days": 30, "max_mb": 500}`，事件照片的开关、保留天数和总大小上限。
-- `samples`：`{"enabled": true, "keep": 300, "auto": {"enabled": false, "keep": 200, "every": 20}}`，手动保存的样本的开关和最多保留几张；`auto` 是自动收集：某次检测没认出猫、却看到了可疑的东西（一个没到阈值的"猫"，或认成了狗、熊之类）时，每 `every` 秒最多自动存一张到 `data/samples/auto/`（最多 `keep` 张，旧的自动删）。猫的背影、跑动的猫多半就在这里面。默认关，要用的话把 `enabled` 改成 `true`。
+- `samples`：`{"enabled": true, "keep": 300, "auto": {"enabled": false, "keep": 200, "every": 20}}`，手动保存的样本的开关和最多保留几张；`auto` 是自动收集：某次检测没认出猫、却看到了可疑的东西（一个置信度到 `conf`（0.15）但没到阈值、而且不是大得占去半个画面的"猫"，或认成了狗、熊之类，置信度至少 0.25）时，每 `every` 秒最多自动存一张到 `data/samples/auto/`（最多 `keep` 张，旧的自动删）。猫的背影、跑动的猫多半就在这里面。默认关，要用的话把 `enabled` 改成 `true`。
 - `fake`：只对 `--backend fake` 有效，例如 `{"speed": 0.3}`。
 - `log`：旧版事件日志的路径，只在第一次启动时导入一次。
 - `tracker.enter_frames`：连续多少帧在区域内才算进入（防误检抖动）。
