@@ -263,14 +263,29 @@ class SampleLoopTest(unittest.TestCase):
         return auto
 
     @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
-    def test_a_look_that_found_no_cat_but_a_doubtful_one_is_kept_now_and_then(self):
-        auto = self.auto_loop(self.doubtful_backend())           # 0.3 s of looks, one picture every 0.1 s at most
-        self.assertGreaterEqual(auto.count(), 2)
-        self.assertLessEqual(auto.count(), 4)
+    def test_a_look_that_found_no_cat_but_a_doubtful_one_is_kept_but_the_same_thing_only_once(self):
+        # 0.3 s of looks at a doubtful thing that does not move, one picture allowed every 0.1 s: it is the
+        # same cushion every time, so one picture of it is enough
+        auto = self.auto_loop(self.doubtful_backend())
+        self.assertEqual(auto.count(), 1)
         with open(auto.path(auto.latest(1)[0] + ".json"), encoding="utf-8") as f:
             info = json.load(f)
         self.assertEqual(info["weak"][0][1], 0.2)
         self.assertIn("doubtful", info["why"])
+
+    @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
+    def test_a_doubtful_thing_somewhere_else_is_kept_too(self):
+        from test_app import CountingBackend
+        places = [(0.1, 0.1, 0.3, 0.3), (0.6, 0.6, 0.8, 0.8)]
+
+        class Wandering(CountingBackend):
+            animals = []
+            last_detections = []
+            fresh = True
+            weak = []
+        backend = Wandering([(np.zeros((48, 64, 3), np.uint8), None, None)], work=0.01,
+                            on_read=lambda n: setattr(backend, "weak", [("cat", 0.2, places[(n // 5) % 2])]))
+        self.assertGreaterEqual(self.auto_loop(backend, frames=40, every=0.02).count(), 2)
 
     @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
     def test_hardly_anything_and_things_as_big_as_the_picture_are_not_worth_keeping(self):
@@ -278,6 +293,8 @@ class SampleLoopTest(unittest.TestCase):
         self.assertEqual(self.auto_loop(faint).count(), 0)
         wall = self.doubtful_backend(weak=[("cat", 0.2, (0.0, 0.0, 0.8, 0.9))])         # a bowl in front of the lens
         self.assertEqual(self.auto_loop(wall).count(), 0)
+        big = self.doubtful_backend(weak=[("cat", 0.2, (0.0, 0.0, 0.6, 0.6))])          # a third of the picture or more
+        self.assertEqual(self.auto_loop(big).count(), 0)
         weak_animal = self.doubtful_backend(weak=[], animals=[("dog", 0.2, (0.2, 0.2, 0.4, 0.4))])  # animals need 0.25
         self.assertEqual(self.auto_loop(weak_animal).count(), 0)
 

@@ -155,14 +155,28 @@ def _keep_sample(samples, backend, tracker, frame, why=None):
         return ""
 
 
+def _area(box):
+    return (box[2] - box[0]) * (box[3] - box[1])
+
+
+def _overlap(a, b):
+    w = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    h = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = w * h
+    union = _area(a) + _area(b) - inter
+    return inter / union if union > 0 else 0.0
+
+
 def _doubt(backend, conf):
-    """Did the last look see something that might have been a cat? A cat the network was unsure about (at
-    least `conf` sure, and not as big as half the picture: that is a wall or a bowl right in front of the
-    lens), or another animal it may have taken for one."""
-    def area(box):
-        return (box[2] - box[0]) * (box[3] - box[1])
-    return (any(c >= conf and area(box) <= 0.5 for _, c, box in getattr(backend, "weak", None) or [])
-            or any(c >= max(conf, 0.25) and area(box) <= 0.5 for _, c, box in getattr(backend, "animals", None) or []))
+    """The box of what the last look saw that might have been a cat, or None: a cat the network was
+    unsure about (at least `conf` sure) or another animal it may have taken for one (at least 0.25). Not
+    when it is as big as a third of the picture: that is a wall or a bowl right in front of the lens."""
+    best = None
+    for found, floor in ((getattr(backend, "weak", None), conf), (getattr(backend, "animals", None), max(conf, 0.25))):
+        for _, c, box in found or []:
+            if c >= floor and _area(box) <= 0.3 and (best is None or c > best[0]):
+                best = (c, box)
+    return best[1] if best else None
 
 
 def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, max_fps=0,
@@ -190,6 +204,7 @@ def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, 
     avg_dt = 0.0  # moving average of the time between pictures (average the times, not the rates:
     min_dt = 1.0 / max_fps if max_fps else 0.0  # a picture that was already waiting would count as 1000 fps)
     last_auto = -1e9
+    auto_seen = None  # (time, box) of the doubtful thing the last automatic sample was about
     cache = StateCache(store)
     next_purge = 0.0
     if debug:
@@ -234,9 +249,14 @@ def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, 
                 if asked:
                     shared.set_sample_result(name)
         if (auto_samples is not None and box is None and getattr(backend, "fresh", True)
-                and now - last_auto >= auto_every and _doubt(backend, auto_conf)):
-            last_auto = now
-            _keep_sample(auto_samples, backend, tracker, frame, why="a doubtful cat or another animal, no cat")
+                and now - last_auto >= auto_every):
+            doubtful = _doubt(backend, auto_conf)
+            # the same doubtful thing in the same place (a cushion that looks like a cat) is kept once in
+            # ten minutes, not every auto_every seconds
+            if doubtful is not None and not (auto_seen is not None and now - auto_seen[0] < 600
+                                             and _overlap(doubtful, auto_seen[1]) >= 0.6):
+                last_auto, auto_seen = now, (now, doubtful)
+                _keep_sample(auto_samples, backend, tracker, frame, why="a doubtful cat or another animal, no cat")
 
         # between two detections (see detector.max_fps) the picture is new but the result is the
         # old one: counting it again would make one sighting look like several frames in a row
