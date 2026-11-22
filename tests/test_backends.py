@@ -257,6 +257,19 @@ class JetsonBackendTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.make_csi([], interpolation=6)
 
+    def test_csi_exposure_gain_and_noise_reduction_can_be_set(self):
+        b, cv2 = self.make_csi([])
+        b.close()
+        source = cv2.captures[0].pipeline.split(" ! ")[0]
+        self.assertEqual(source, "nvarguscamerasrc sensor-id=0 sensor-mode=3")  # automatic by default
+        b, cv2 = self.make_csi([], exposure_ms=8, gain_max=12, tnr=False)
+        b.close()
+        source = cv2.captures[0].pipeline.split(" ! ")[0]
+        self.assertEqual(source, 'nvarguscamerasrc sensor-id=0 sensor-mode=3 exposuretimerange="13000 8000000" '
+                                 'gainrange="1 12" tnr-mode=0')
+        with self.assertRaises(ValueError):
+            self.make_csi([], exposure_ms=-1)
+
     def test_csi_frame_size_is_independent_of_the_sensor_size(self):
         b, cv2 = self.make_csi([], width=1024, height=768)
         b.close()
@@ -309,22 +322,31 @@ class JetsonBackendTest(unittest.TestCase):
     # ---- YOLO detector (TensorRT part faked) ----
 
     def make_yolo(self, found, detector=None, **kw):
+        """found: the list every look returns, or a function of the number of the look (0, 1, ...)."""
         install_fake_cv2(True, 0.01)
         state = install_stub([], [], with_inference=False)  # YOLO must not need jetson.inference
-        created = {}
+        created = {"instances": [], "calls": 0, "by": []}
         fake = types.ModuleType("catcam.yolo")
         fake.CAT = 15
+        fake.COCO = ["class%d" % i for i in range(80)]
+        for index, name in ((14, "bird"), (15, "cat"), (16, "dog"), (17, "horse"), (18, "sheep"),
+                            (19, "cow"), (21, "bear"), (77, "teddy bear")):
+            fake.COCO[index] = name
 
         class YoloTrt(object):
             w, h = 512, 384          # network input: 4:3, like the camera picture
 
             def __init__(self, engine, utils, conf, iou, class_ids):
-                created.update(engine=engine, conf=conf, iou=iou, class_ids=class_ids)
-                created["windows"] = []
+                self.engine = engine
+                created["instances"].append(dict(engine=engine, conf=conf, iou=iou, class_ids=class_ids))
+                if len(created["instances"]) == 1:
+                    created.update(engine=engine, conf=conf, iou=iou, class_ids=class_ids, windows=[])
 
             def detect(self, frame, window=None):
                 created["windows"].append(window)
-                return found
+                created["by"].append(self.engine)
+                created["calls"] += 1
+                return list(found(created["calls"] - 1)) if callable(found) else found
         fake.YoloTrt = YoloTrt
         sys.modules["catcam.yolo"] = fake
         from catcam.backends import JetsonBackend
@@ -336,7 +358,8 @@ class JetsonBackendTest(unittest.TestCase):
         b, created, _ = self.make_yolo([])
         b.close()
         self.assertEqual({k: created[k] for k in ("engine", "conf", "iou", "class_ids")},
-                         {"engine": "m.engine", "conf": 0.4, "iou": 0.5, "class_ids": (15,)})
+                         {"engine": "m.engine", "conf": 0.4, "iou": 0.5,
+                          "class_ids": (14, 15, 16, 17, 18, 19, 21, 77)})  # the cat, and the animals it may be taken for
         b, created, _ = self.make_yolo([], detector={"min_conf": 0.3, "iou": 0.6, "all_classes": True})
         b.close()
         self.assertEqual({k: created[k] for k in ("engine", "conf", "iou", "class_ids")},
@@ -466,8 +489,116 @@ class JetsonBackendTest(unittest.TestCase):
             self.assertAlmostEqual(got, want)
         for got, want in zip(point, (0.6, 0.7)):
             self.assertAlmostEqual(got, want)
-        self.assertEqual([n for n, _, _ in b.last_detections], ["dog", "cat", "cat"])
+        self.assertEqual([n for n, _, _ in b.last_detections], ["cat", "cat"])
+        self.assertEqual([n for n, _, _ in b.animals], ["dog"])  # not a cat: only for the diagnostic view
         self.assertEqual(state["from_numpy"], 0)  # no CUDA image is built for YOLO
+
+    # ---- following the cat ----
+
+    SURE = ("cat", 0.8, (0.45, 0.45, 0.55, 0.55))
+
+    def test_a_found_cat_is_followed_in_a_window_and_looked_at_more_often(self):
+        b, created, _ = self.make_yolo([self.SURE], detector={"max_fps": 2, "track_fps": 50})
+        try:
+            b.read()
+            self.assertTrue(b.tracking)
+            self.assertIsNone(b.roi)                          # the first look was at the whole picture
+            time.sleep(0.03)
+            b.read()                                          # 50 looks a second now, not 2
+            self.assertTrue(b.fresh)
+            self.assertIsNotNone(created["windows"][-1])
+            self.assertEqual(b.roi, created["windows"][-1])
+            l, t, r, bottom = b.roi
+            self.assertLess(r - l, 0.5)
+        finally:
+            b.close()
+
+    def test_a_doubtful_detection_next_to_the_followed_cat_still_counts(self):
+        script = [[self.SURE], [("cat", 0.2, (0.46, 0.45, 0.56, 0.55))]]
+        b, _, _ = self.make_yolo(lambda n: script[min(n, 1)], detector={"track_fps": 100, "weak_conf": 0.1})
+        try:
+            b.read()
+            time.sleep(0.02)
+            frame, point, box = b.read()
+            self.assertTrue(b.fresh)
+            self.assertIsNotNone(box)
+            self.assertEqual([c for _, c, _ in b.last_detections], [0.2])
+            self.assertEqual(b.weak, [])
+        finally:
+            b.close()
+
+    def test_the_same_doubtful_detection_means_nothing_when_no_cat_is_followed(self):
+        b, _, _ = self.make_yolo([("cat", 0.2, (0.46, 0.45, 0.56, 0.55))], detector={"weak_conf": 0.1})
+        try:
+            frame, point, box = b.read()
+            self.assertIsNone(box)
+            self.assertEqual(len(b.weak), 1)
+            self.assertFalse(b.tracking)
+        finally:
+            b.close()
+
+    def test_between_two_looks_the_box_moves_on_with_the_cat(self):
+        b, _, _ = self.make_yolo([self.SURE], detector={"max_fps": 1, "track_fps": 1})
+        try:
+            b.read()
+            b.finder.track.velocity = (0.5, 0.0)              # 0.5 pictures a second to the right
+            b.finder.track.t = time.time() - 0.1
+            point, box = b._shown(time.time())
+            self.assertAlmostEqual(box[0], 0.45 + 0.05, delta=0.02)
+            self.assertAlmostEqual(point[0], 0.5 + 0.05, delta=0.02)
+            self.assertAlmostEqual(box[2] - box[0], 0.1)      # same size
+        finally:
+            b.close()
+
+    def test_a_smaller_network_can_do_the_following(self):
+        b, created, _ = self.make_yolo([self.SURE], detector={"track_engine": "small.engine", "track_fps": 100,
+                                                              "min_conf": 0.4})
+        try:
+            self.assertEqual([(i["engine"], i["conf"]) for i in created["instances"]],
+                             [("m.engine", 0.4), ("small.engine", 0.15)])  # it must report down to track_conf
+            b.read()
+            time.sleep(0.02)
+            b.read()
+            time.sleep(0.02)
+            b.read()
+            self.assertEqual(created["by"], ["m.engine", "small.engine", "small.engine"])
+        finally:
+            b.close()
+
+    def test_following_can_be_switched_off(self):
+        b, created, _ = self.make_yolo([self.SURE], detector={"track": False})
+        try:
+            b.read()
+            b.read()
+            self.assertFalse(b.tracking)
+            self.assertEqual(created["windows"], [None, None])
+        finally:
+            b.close()
+
+    def test_a_dog_can_be_listed_as_cat_like(self):
+        dog = ("dog", 0.6, (0.4, 0.4, 0.6, 0.6))
+        b, created, _ = self.make_yolo([dog])
+        try:
+            self.assertIsNone(b.read()[2])                    # not by default
+        finally:
+            b.close()
+        b, created, _ = self.make_yolo([dog], detector={"cat_like": ["dog", "nonsense"]})
+        try:
+            frame, point, box = b.read()
+            self.assertEqual(box, (0.4, 0.4, 0.6, 0.6))
+            self.assertIn(16, created["class_ids"])
+        finally:
+            b.close()
+
+    def test_describe_says_how_the_cat_is_looked_for(self):
+        b, _, _ = self.make_yolo([self.SURE], detector={"track_engine": "small.engine"})
+        try:
+            self.assertFalse(b.describe()["tracked"])
+            b.read()
+            info = b.describe()
+            self.assertEqual((info["input"], info["follow_input"], info["tracked"]), ([512, 384], [512, 384], True))
+        finally:
+            b.close()
 
     def test_yolo_without_cat_returns_the_frame_only(self):
         b, _, _ = self.make_yolo([("dog", 0.9, (0.0, 0.0, 0.2, 0.2))])

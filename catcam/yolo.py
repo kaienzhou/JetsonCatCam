@@ -114,38 +114,16 @@ def from_window(box, window):
     return (l + box[0] * w, t + box[1] * h, l + box[2] * w, t + box[3] * h)
 
 
-class YoloTrt(object):
-    """Runs a YOLOv8 TensorRT engine on BGR frames (OpenCV) and returns normalized boxes."""
+class YoloBase(object):
+    """Everything around a YOLOv8 network, whatever runs it: frame -> network input, and the
+    network's output -> boxes normalized to the frame. Subclasses set cv2, conf, iou, class_ids,
+    names, w, h and implement _infer(blob)."""
 
-    def __init__(self, engine_path, utils, conf=0.4, iou=0.5, class_ids=(CAT,)):
-        import cv2
-        import tensorrt as trt
-        self.cv2 = cv2
-        self.conf = conf
-        self.iou = iou
-        self.class_ids = list(class_ids) if class_ids else None
-        logger = trt.Logger(trt.Logger.WARNING)
-        with open(engine_path, "rb") as f:
-            self.engine = trt.Runtime(logger).deserialize_cuda_engine(f.read())
-        if self.engine is None:
-            raise RuntimeError("cannot load TensorRT engine %s (built with another TensorRT "
-                               "version or for another GPU?)" % engine_path)
-        self.ctx = self.engine.create_execution_context()
-        shape_in = tuple(self.engine.get_binding_shape(0))    # (1, 3, H, W)
-        shape_out = tuple(self.engine.get_binding_shape(1))   # (1, 4 + classes, N)
-        if len(shape_in) != 4 or shape_in[0] != 1 or -1 in shape_in + shape_out:
-            raise RuntimeError("engine needs static shapes, got %s -> %s" % (shape_in, shape_out))
-        self.h, self.w = shape_in[2], shape_in[3]
-        self.rows, self.anchors = shape_out[1], shape_out[2]
-        self.mem_in = utils.cudaAllocMapped(size=3 * self.h * self.w * 4)
-        self.mem_out = utils.cudaAllocMapped(size=self.rows * self.anchors * 4)
-        # numpy views of the mapped memory (shape (rows*cols, width, 1) -> reshape is a view)
-        self.view_in = utils.cudaToNumpy(self.mem_in, width=self.w, height=3 * self.h, depth=1)
-        self.view_in = self.view_in.reshape(3, self.h, self.w)
-        self.view_out = utils.cudaToNumpy(self.mem_out, width=self.anchors, height=self.rows, depth=1)
-        self.view_out = self.view_out.reshape(self.rows, self.anchors)
-        self.bindings = [int(self.mem_in.ptr), int(self.mem_out.ptr)]
-        self.names = COCO
+    names = COCO
+
+    def _infer(self, blob):
+        """(1, 3, h, w) float32 RGB 0..1 -> output of the network as (4 + classes, anchors)."""
+        raise NotImplementedError
 
     def detect(self, frame, window=None):
         """frame: BGR uint8 (h, w, 3) -> [(class name, score, (l, t, r, b) normalized to the frame)].
@@ -173,14 +151,86 @@ class YoloTrt(object):
             canvas[dy:dy + nh, dx:dx + nw] = img
             img = canvas
         blob = cv2.dnn.blobFromImage(img, 1.0 / 255.0, (self.w, self.h), swapRB=True, crop=False)
-        np.copyto(self.view_in, blob.reshape(3, self.h, self.w))
-        if not self.ctx.execute_v2(self.bindings):
-            raise RuntimeError("TensorRT execution failed")
         results = []
-        # all classes: one bulk copy out of the mapped memory is much faster than letting
-        # numpy walk over it; cat only: reading a single row straight from it is cheapest
-        out = np.array(self.view_out) if self.class_ids is None else self.view_out
-        for cid, score, box in decode(out, self.conf, self.iou, self.class_ids):
+        for cid, score, box in decode(self._infer(blob), self.conf, self.iou, self.class_ids):
             box = to_frame(box, fw, fh, scale, dx, dy)
             results.append((self.names[cid], score, from_window(box, window) if window else box))
         return results
+
+
+class OnnxYolo(YoloBase):
+    """The same thing with onnxruntime on a normal computer (no Jetson): for trying out ideas
+    and for tests that need a real network. Takes the .onnx files tools/export_yolo.sh makes."""
+
+    def __init__(self, onnx_path, conf=0.4, iou=0.5, class_ids=(CAT,), threads=0):
+        import cv2
+        import onnxruntime
+        self.cv2 = cv2
+        self.conf = conf
+        self.iou = iou
+        self.class_ids = list(class_ids) if class_ids else None
+        options = onnxruntime.SessionOptions()
+        if threads:
+            options.intra_op_num_threads = threads
+        options.log_severity_level = 3
+        self.session = onnxruntime.InferenceSession(onnx_path, options, providers=["CPUExecutionProvider"])
+        spec = self.session.get_inputs()[0]
+        self.input_name = spec.name
+        self.h, self.w = int(spec.shape[2]), int(spec.shape[3])
+
+    def _infer(self, blob):
+        return self.session.run(None, {self.input_name: blob})[0][0]
+
+
+_LOGGER = []
+
+
+def trt_logger(trt):
+    """The one TensorRT logger of this process, kept alive for good. TensorRT remembers the first logger it
+    is given and keeps using it: a logger that goes out of scope after the first engine was loaded (and a
+    second engine, the one that follows the cat, bringing its own) made the process crash on exit."""
+    if not _LOGGER:
+        _LOGGER.append(trt.Logger(trt.Logger.WARNING))
+    return _LOGGER[0]
+
+
+class YoloTrt(YoloBase):
+    """Runs a YOLOv8 TensorRT engine on BGR frames (OpenCV) and returns normalized boxes."""
+
+    def __init__(self, engine_path, utils, conf=0.4, iou=0.5, class_ids=(CAT,)):
+        import cv2
+        import tensorrt as trt
+        self.cv2 = cv2
+        self.conf = conf
+        self.iou = iou
+        self.class_ids = list(class_ids) if class_ids else None
+        self.runtime = trt.Runtime(trt_logger(trt))
+        with open(engine_path, "rb") as f:
+            self.engine = self.runtime.deserialize_cuda_engine(f.read())
+        if self.engine is None:
+            raise RuntimeError("cannot load TensorRT engine %s (built with another TensorRT "
+                               "version or for another GPU?)" % engine_path)
+        self.ctx = self.engine.create_execution_context()
+        shape_in = tuple(self.engine.get_binding_shape(0))    # (1, 3, H, W)
+        shape_out = tuple(self.engine.get_binding_shape(1))   # (1, 4 + classes, N)
+        if len(shape_in) != 4 or shape_in[0] != 1 or -1 in shape_in + shape_out:
+            raise RuntimeError("engine needs static shapes, got %s -> %s" % (shape_in, shape_out))
+        self.h, self.w = shape_in[2], shape_in[3]
+        self.rows, self.anchors = shape_out[1], shape_out[2]
+        self.mem_in = utils.cudaAllocMapped(size=3 * self.h * self.w * 4)
+        self.mem_out = utils.cudaAllocMapped(size=self.rows * self.anchors * 4)
+        # numpy views of the mapped memory (shape (rows*cols, width, 1) -> reshape is a view)
+        self.view_in = utils.cudaToNumpy(self.mem_in, width=self.w, height=3 * self.h, depth=1)
+        self.view_in = self.view_in.reshape(3, self.h, self.w)
+        self.view_out = utils.cudaToNumpy(self.mem_out, width=self.anchors, height=self.rows, depth=1)
+        self.view_out = self.view_out.reshape(self.rows, self.anchors)
+        self.bindings = [int(self.mem_in.ptr), int(self.mem_out.ptr)]
+        self.names = COCO
+
+    def _infer(self, blob):
+        np.copyto(self.view_in, blob.reshape(3, self.h, self.w))
+        if not self.ctx.execute_v2(self.bindings):
+            raise RuntimeError("TensorRT execution failed")
+        # all classes: one bulk copy out of the mapped memory is much faster than letting
+        # numpy walk over it; cat only: reading a single row straight from it is cheapest
+        return np.array(self.view_out) if self.class_ids is None else self.view_out

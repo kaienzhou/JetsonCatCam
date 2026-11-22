@@ -18,6 +18,11 @@ nearest (nvvidconv's default, which drops pixels).
 cat instead of the whole picture (scale = network pixels per sensor pixel, 1 = no
 shrinking). It shows what zooming in on a zone could gain.
 
+An <engine> ending in .onnx is run with onnxruntime, so everything here also works on a
+normal computer (slower, but nothing else is needed than the .onnx files). --blur 0,16,32
+repeats the test with the cat smeared by that many sensor pixels sideways, like a cat that
+moves while the shutter is open (the room stays sharp, the camera does not move).
+
 The table shows the best 'cat' confidence (mean over all photos and places) and, in
 brackets, in how many of the tries it was at least --min-conf, which is what the
 tracker needs. It is optimistic: photos are sharper than a real cat seen through a
@@ -57,13 +62,33 @@ def cut_out(path, det):
     return img[y1:y2, x1:x2] if x2 - x1 > 8 and y2 - y1 > 8 else img
 
 
-def paste(background, cat, fraction, place):
+def make_detector(path, conf, iou):
+    """A YOLO detector for an .onnx file (onnxruntime, any computer) or a TensorRT engine (Jetson)."""
+    from catcam.yolo import OnnxYolo, YoloTrt
+    if path.endswith(".onnx"):
+        return OnnxYolo(path, conf=conf, iou=iou)
+    try:
+        import jetson.utils as utils
+    except ImportError:
+        import jetson_utils as utils
+    return YoloTrt(path, utils, conf=conf, iou=iou)
+
+
+def motion_blur(img, length):
+    """Smear a picture sideways over `length` pixels (a cat that moved while the shutter was open)."""
+    if length <= 1:
+        return img
+    kernel = np.full((1, int(length)), 1.0 / int(length), np.float32)
+    return cv2.filter2D(img, -1, kernel, borderType=cv2.BORDER_REPLICATE)
+
+
+def paste(background, cat, fraction, place, blur=0):
     """-> (background with the cat crop `fraction` of the picture width wide, soft edges;
-    centre of the cat in pixels)."""
+    centre of the cat in pixels). blur: smear the cat sideways over that many pixels."""
     h, w = background.shape[:2]
     cw = max(8, int(round(w * fraction)))
     ch = max(8, int(round(cat.shape[0] * cw / float(cat.shape[1]))))
-    small = cv2.resize(cat, (cw, ch), interpolation=cv2.INTER_AREA)
+    small = motion_blur(cv2.resize(cat, (cw, ch), interpolation=cv2.INTER_AREA), blur)
     out = background.copy()
     x = int(min(max(0, place[0] * w - cw / 2.0), w - cw))
     y = int(min(max(0, place[1] * h - ch / 2.0), h - ch))
@@ -111,14 +136,11 @@ def main():
     ap.add_argument("--distances", default="2,3,4,5,6,7", help="metres, comma separated")
     ap.add_argument("--min-conf", type=float, default=0.3, help="the threshold the tracker uses (config min_conf)")
     ap.add_argument("--degrade", action="store_true", help="blur and noise like a real lens and sensor")
+    ap.add_argument("--blur", default="0", help="sideways smear of the cat in sensor pixels, comma separated "
+                                               "(a moving cat; 0 = standing still)")
     ap.add_argument("--iou", type=float, default=0.5)
     args = ap.parse_args()
-
-    try:
-        import jetson.utils as utils
-    except ImportError:
-        import jetson_utils as utils
-    from catcam.yolo import YoloTrt
+    blurs = [int(v) for v in args.blur.split(",")]
 
     sw, sh = [int(v) for v in args.sensor.lower().split("x")]
     bg = cv2.imread(args.background)
@@ -134,7 +156,7 @@ def main():
     pipes = []  # (label, frame size or None for a window, window scale or shrink filter, engine)
     for spec in args.pipe:
         kind, _, engine = spec.partition(":")
-        name = os.path.basename(engine).replace("yolov8n_", "").replace(".fp16.engine", "")
+        name = os.path.basename(engine).replace("yolov8n_", "").replace(".fp16.engine", "").replace(".onnx", "")
         if kind.startswith("win@"):
             pipes.append(("window x%s %s" % (kind[4:], name), None, float(kind[4:]), engine))
         else:
@@ -146,40 +168,46 @@ def main():
             pipes.append((label, (fw, fh), filters[how or "area"], engine))
 
     # the photos are cut out once, with the first engine
-    det = YoloTrt(pipes[0][3], utils, conf=0.2, iou=args.iou)
+    det = make_detector(pipes[0][3], 0.2, args.iou)
     crops = [(os.path.basename(p), cut_out(p, det)) for p in args.cats]
     del det
 
     print("cat %.0f cm wide, camera %.1f deg wide, %s -> detector" % (args.cat_width * 100, args.fov, args.sensor))
     print("%-34s" % "distance (m)" + "".join("%12.1f" % d for d in distances))
     print("%-34s" % "cat width in the picture" + "".join("%11.1f%%" % (f * 100) for f in fractions))
-    scenes = []  # per distance: [(picture, cat centre)]
-    for f in fractions:
-        row = []
-        for _, crop in crops:
-            for place in PLACES:
-                scene, centre = paste(bg, crop, f, place)
-                row.append((degrade(scene, rng) if args.degrade else scene, centre))
-        scenes.append(row)
+    scenes = {}  # blur -> per distance: [(picture, cat centre)]
+    for blur in blurs:
+        scenes[blur] = []
+        for f in fractions:
+            row = []
+            for _, crop in crops:
+                for place in PLACES:
+                    scene, centre = paste(bg, crop, f, place, blur)
+                    row.append((degrade(scene, rng) if args.degrade else scene, centre))
+            scenes[blur].append(row)
     empty = [degrade(bg, rng) if args.degrade else bg]
 
     for label, size, how, engine in pipes:
-        det = YoloTrt(engine, utils, conf=0.02, iou=args.iou)
+        det = make_detector(engine, 0.02, args.iou)
 
         def frame_of(scene, centre):
             if size is None:  # a window; `how` is its scale
                 return window(scene, centre, (det.w, det.h), how)
             return scene if size == (sw, sh) else cv2.resize(scene, size, interpolation=how)
 
-        cells = []
-        for row in scenes:
-            scores = [best_cat(det, frame_of(scene, centre)) for scene, centre in row]
-            hit = sum(1 for s in scores if s >= args.min_conf) / float(len(scores))
-            cells.append("%5.2f (%3d%%)" % (sum(scores) / len(scores), round(hit * 100)))
-        # nothing pasted: should stay low
-        nothing = max(best_cat(det, frame_of(empty[0], (int(sw * x), int(sh * y)))) for x, y in PLACES)
-        print("%-34s" % label + "".join("%12s" % c for c in cells) + "   (empty room: %.2f)" % nothing)
-        sys.stdout.flush()
+        for blur in blurs:
+            cells = []
+            for row in scenes[blur]:
+                scores = [best_cat(det, frame_of(scene, centre)) for scene, centre in row]
+                hit = sum(1 for s in scores if s >= args.min_conf) / float(len(scores))
+                cells.append("%5.2f (%3d%%)" % (sum(scores) / len(scores), round(hit * 100)))
+            tail = ""
+            if blur == blurs[0]:  # nothing pasted: should stay low
+                nothing = max(best_cat(det, frame_of(empty[0], (int(sw * x), int(sh * y)))) for x, y in PLACES)
+                tail = "   (empty room: %.2f)" % nothing
+            row_label = label + (" blur %dpx" % blur if len(blurs) > 1 or blur else "")
+            print("%-34s" % row_label + "".join("%12s" % c for c in cells) + tail)
+            sys.stdout.flush()
         del det
 
 

@@ -15,7 +15,7 @@ from .zones import Zone, ZoneTracker
 LABEL = {"appear": "出现", "lost": "离开视野", "enter": "进入", "leave": "离开"}
 
 
-def draw(cv2, frame, zones, box, current, detections=None, weak=None, window=None):
+def draw(cv2, frame, zones, box, current, detections=None, weak=None, window=None, animals=None, roi=None):
     import numpy as np
     h, w = frame.shape[:2]
     for z in zones:
@@ -26,6 +26,14 @@ def draw(cv2, frame, zones, box, current, detections=None, weak=None, window=Non
     if window:  # the part of the picture the detector looks at (cats outside it are not found)
         cv2.rectangle(frame, (int(window[0] * w), int(window[1] * h)),
                       (int(window[2] * w) - 1, int(window[3] * h) - 1), (255, 255, 255), 1)
+    if roi:  # debug: the small part it looks at while it follows a cat
+        cv2.rectangle(frame, (int(roi[0] * w), int(roi[1] * h)),
+                      (int(roi[2] * w) - 1, int(roi[3] * h) - 1), (255, 255, 0), 1)
+    for name, conf, (l, t, r, b) in animals or []:  # debug: other animals (the cat from behind?)
+        p1 = (int(l * w), int(t * h))
+        cv2.rectangle(frame, p1, (int(r * w), int(b * h)), (255, 0, 255), 1)
+        cv2.putText(frame, "%s %.2f" % (name, conf), (p1[0], max(12, p1[1] - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 255), 1)
     for name, conf, (l, t, r, b) in weak or []:  # debug: cats the network was not sure enough about
         p1 = (int(l * w), int(t * h))
         cv2.rectangle(frame, p1, (int(r * w), int(b * h)), (150, 150, 150), 1)
@@ -74,8 +82,9 @@ class StateCache(object):
         self.day, self.day_start, self.loaded, self.dirty = day, today["t0"], now, False
 
 
-def make_state(tracker, cache, status, now, fps=0.0, timing=None):
-    """status: 'starting' (loading the model), 'ok', or 'no_camera' (no frames for 5 s)."""
+def make_state(tracker, cache, status, now, fps=0.0, timing=None, following=False):
+    """status: 'starting' (loading the model), 'ok', or 'no_camera' (no frames for 5 s).
+    following: the detector is following a cat closely (see finder.py)."""
     cache.refresh(now)
     totals, visits = dict(cache.totals), dict(cache.visits)
     if tracker.current is not None and tracker.entered_at is not None:
@@ -90,6 +99,7 @@ def make_state(tracker, cache, status, now, fps=0.0, timing=None):
              "events": cache.recent, "zones": [z.name for z in tracker.zones]}
     if timing:
         state["timing"] = {k: round(v, 1) for k, v in timing.items()}
+    state["following"] = bool(following)
     return state
 
 
@@ -199,8 +209,12 @@ def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, 
         status = "ok"
         frame, point, box = result
 
-        if samples is not None and shared.take_sample_request():  # before anything is drawn on the frame
-            shared.set_sample_result(_keep_sample(samples, backend, tracker, frame))
+        if samples is not None:  # before anything is drawn on the frame
+            asked = shared.take_sample_request()   # somebody waits for the answer to this one
+            if shared.burst_due() or asked:
+                name = _keep_sample(samples, backend, tracker, frame)
+                if asked:
+                    shared.set_sample_result(name)
 
         # between two detections (see detector.max_fps) the picture is new but the result is the
         # old one: counting it again would make one sighting look like several frames in a row
@@ -222,7 +236,9 @@ def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, 
             show = shared.debug
             dets = getattr(backend, "last_detections", None) if show else None
             weak = getattr(backend, "weak", None) if show else None
-            draw(cv2, frame, tracker.zones, box, tracker.current, dets, weak, window)
+            animals = getattr(backend, "animals", None) if show else None
+            roi = getattr(backend, "roi", None) if show else None
+            draw(cv2, frame, tracker.zones, box, tracker.current, dets, weak, window, animals, roi)
             ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
             if ok:
                 jpeg = buf.tobytes()
@@ -230,7 +246,8 @@ def run(backend, tracker, store, shared, notify_url, notify_zones, debug=False, 
                     shared.set_frame(jpeg)
 
         _record(store, cache, events, jpeg, notify_url, notify_zones)
-        shared.set_state(make_state(tracker, cache, status, now, fps, getattr(backend, "timing", None)))
+        shared.set_state(make_state(tracker, cache, status, now, fps, getattr(backend, "timing", None),
+                                    getattr(backend, "tracking", False)))
 
         spent = time.time() - t_iter  # the whole iteration, detection included
         if spent < min_dt:  # frame cap: the next read() then returns the newest frame at once

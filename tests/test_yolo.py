@@ -103,6 +103,28 @@ class WindowTest(unittest.TestCase):
             self.assertAlmostEqual(g, w)
 
 
+@unittest.skipIf(np is None, "numpy not installed")
+class LoggerTest(unittest.TestCase):
+    def setUp(self):
+        del yolo._LOGGER[:]
+
+    def tearDown(self):
+        del yolo._LOGGER[:]
+
+    def test_every_engine_in_the_process_gets_the_same_logger(self):
+        made = []
+
+        class FakeTrt(object):
+            class Logger(object):
+                WARNING = 1
+
+                def __init__(self, level):
+                    made.append(self)
+        first, second = yolo.trt_logger(FakeTrt), yolo.trt_logger(FakeTrt)
+        self.assertIs(first, second)
+        self.assertEqual(len(made), 1)
+
+
 class FakeContext(object):
     """Stands in for the TensorRT execution context: 'finds' one cat in the middle of the input."""
 

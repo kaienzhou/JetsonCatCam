@@ -180,7 +180,8 @@
       this.status.textContent = main;
       this.status.className = "status" + (s.zone ? " in" : "");
       const t = s.timing;
-      this.sub.textContent = sub || (s.fps ? s.fps + " 帧/秒" + (t && t.detect ? "（检测 " + t.detect + " 毫秒）" : "") : "");
+      this.sub.textContent = sub || (s.fps ? s.fps + " 帧/秒" + (t && t.detect ? "（检测 " + t.detect + " 毫秒" +
+        (s.following ? "，正在跟着猫" : "") + "）" : "") : "");
 
       clear(this.totals);
       const entries = Object.keys(s.totals || {}).map(function (k) { return [k, s.totals[k]]; })
@@ -725,7 +726,7 @@
       };
       const card = h("div", {class: "card"}, h("h2", {text: "检测诊断"}),
         h("div", {class: "row between"}, h("span", {text: "在直播画面上显示模型看到了什么"}), state, button),
-        h("p", {class: "muted small", text: "黄框：模型认出的猫（带置信度，高于 min_conf 才算数）。灰框带问号：模型有点怀疑是猫、但没到阈值。白色细框：检测范围（只看你画的区域并放大）。猫离得远却没被认出来时，先打开这个看看。"}));
+        h("p", {class: "muted small", text: "黄框：模型认出的猫（带置信度）。灰框带问号：模型有点怀疑是猫、但没到阈值。品红框：模型把它当成了别的动物，比如狗（猫的背影常被认成狗）。白色细框：检测范围（只看你画的区域并放大）。青色细框：正在贴着猫看的那一小块。猫没被认出来时，先打开这个看看。"}));
       if (samples !== null && samples !== undefined) {
         const count = h("span", {class: "muted"});
         const keep = h("button", {class: "btn", text: "存一张样本"});
@@ -742,6 +743,19 @@
           keep.disabled = false;
         };
         card.appendChild(h("div", {class: "row between"}, h("span", {text: "猫在画面里却没被认出来时，点一下"}), count, keep));
+        const burst = h("button", {class: "btn", text: "连拍 20 秒"});
+        burst.onclick = async function () {
+          burst.disabled = true;
+          try {
+            const res = await postJson("/api/sample", {burst: 40, every: 0.5});
+            toast("开始连拍，约 " + Math.round(res.seconds) + " 秒：让猫动起来，走近走远、背对、转身都来几次");
+            setTimeout(async function () {
+              try { samples = (await api("/api/samples")).count; showCount(); } catch (e) { /* the count is only a courtesy */ }
+              burst.disabled = false;
+            }, res.seconds * 1000 + 2500);
+          } catch (e) { toast(e.message, true); burst.disabled = false; }
+        };
+        card.appendChild(h("div", {class: "row between"}, h("span", {text: "猫在动的时候：每半秒存一张，共 40 张"}), burst));
         card.appendChild(h("p", {class: "muted small", text: "会把当时的原始画面和模型的判断存在相机的 data/samples/ 里，用来分析为什么没认出来，也能用来训练只认你家猫的模型。只存在这台相机上，不会发到别处。"}));
       }
       return card;

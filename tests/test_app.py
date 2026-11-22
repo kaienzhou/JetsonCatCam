@@ -192,6 +192,21 @@ class PictureTest(RunLoopTestCase):
         self.assertEqual(frame[40, 50].tolist(), [255, 255, 255])    # left edge of the window (white)
         self.assertEqual(frame[20, 20].tolist(), [150, 150, 150])   # left edge of the weak cat's box
 
+    def test_the_overlay_shows_the_followed_cats_window_and_other_animals(self):
+        frame = np.zeros((100, 200, 3), np.uint8)
+        app.draw(cv2, frame, [Zone("all", SQUARE)], None, None, [], [], None,
+                 [("dog", 0.4, (0.5, 0.5, 0.7, 0.7))], (0.1, 0.1, 0.4, 0.5))
+        self.assertEqual(frame[30, 20].tolist(), [255, 255, 0])      # left edge of the following window (cyan)
+        self.assertEqual(frame[60, 100].tolist(), [255, 0, 255])     # left edge of the dog's box (magenta)
+
+    def test_the_state_says_whether_a_cat_is_being_followed(self):
+        class Following(CountingBackend):
+            tracking = True
+        self.run_loop(Following([(None, INSIDE, BOX)]), 3)
+        self.assertIs(self.shared.get_state()["following"], True)
+        self.run_loop(CountingBackend([(None, INSIDE, BOX)]), 3)
+        self.assertIs(self.shared.get_state()["following"], False)
+
 
 class MakeStateTest(unittest.TestCase):
     def test_a_stay_that_began_yesterday_counts_only_from_midnight(self):

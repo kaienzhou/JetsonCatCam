@@ -10,6 +10,7 @@ import os
 import threading
 import time
 
+from .finder import Found
 from .zones import watch_window
 
 
@@ -139,18 +140,32 @@ class CsiCapture(object):
     INTERPOLATION = 5
 
     def __init__(self, cv2, sensor_id=0, sensor_mode=3, sensor_size=(1640, 1232),
-                 size=(640, 480), rate=30, rotate=0, interpolation=INTERPOLATION):
+                 size=(640, 480), rate=30, rotate=0, interpolation=INTERPOLATION,
+                 exposure_ms=0, gain_max=0, tnr=True):
         self.cv2 = cv2
         if interpolation not in range(6):
             raise ValueError("interpolation must be 0..5")
+        if not 0 <= exposure_ms <= 200:
+            raise ValueError("exposure_ms must be between 0 (automatic) and 200")
         out_w, out_h = size if rotate in (0, 180) else (size[1], size[0])
+        # A cat that moves while the shutter is open is smeared, and the network does not know a smeared
+        # cat: 10 px of smear already costs most of the detections. A cap on the exposure time (the
+        # automatic exposure then raises the gain instead) keeps a cat that walks or runs sharp, at the
+        # price of a noisier picture in a dark room. Temporal noise reduction blends frames: a ghost trail.
+        source = "nvarguscamerasrc sensor-id=%d sensor-mode=%d" % (sensor_id, sensor_mode)
+        if exposure_ms:
+            source += ' exposuretimerange="13000 %d"' % int(exposure_ms * 1e6)
+        if gain_max:
+            source += ' gainrange="1 %g"' % gain_max
+        if not tnr:
+            source += " tnr-mode=0"
         self.pipeline = (
-            "nvarguscamerasrc sensor-id=%d sensor-mode=%d ! "
+            "%s ! "
             "video/x-raw(memory:NVMM),width=%d,height=%d,framerate=%d/1,format=NV12 ! "
             "nvvidconv flip-method=%d interpolation-method=%d ! "
             "video/x-raw,width=%d,height=%d,format=BGRx ! "
             "videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false"
-            % (sensor_id, sensor_mode, sensor_size[0], sensor_size[1], rate,
+            % (source, sensor_size[0], sensor_size[1], rate,
                self.FLIP_METHOD[rotate], interpolation, out_w, out_h))
         self.cap = cv2.VideoCapture(self.pipeline, cv2.CAP_GSTREAMER)
         if not self.cap.isOpened():
@@ -212,11 +227,21 @@ class JetsonBackend(object):
     web page keep coming at the camera's rate (read() then returns the last result again,
     with `fresh` False).
 
+    Once a cat is found it is followed (finder.py): the next looks only cover a window around
+    where it should be, a doubtful detection there still counts, and the looks come more often
+    (track_fps, 10). Keys: track (true), track_engine (a smaller engine for following; default:
+    the main one), track_fps, track_conf (0.15), track_scale (2.6 cat sizes), track_min (0.2 of
+    the picture), track_miss (4 looks without the cat end it), cat_like (other classes counted
+    as a cat, e.g. ["dog"]: a cat seen from behind is sometimes taken for one) and animal_conf
+    (0.15: other animals are drawn in the diagnostic view from this confidence).
+
     source "csi://N" (Raspberry Pi camera) is captured through OpenCV/GStreamer
     (see CsiCapture): width/height are the size of the frames used for detection
     (the web page gets them shrunk to display_width), sensor_mode/sensor_width/
     sensor_height pick the sensor mode (default mode 3 = 1640x1232 at 30 fps for the
-    IMX219) and interpolation how the picture is shrunk (see CsiCapture). If no frame
+    IMX219), interpolation how the picture is shrunk, exposure_ms the longest exposure
+    (0: automatic; shorter keeps a moving cat sharp), gain_max and tnr (false: no temporal
+    noise reduction) (see CsiCapture). If no frame
     arrives for `watchdog` seconds the process exits so a supervisor (systemd) can
     restart it together with the camera daemon.
 
@@ -227,10 +252,12 @@ class JetsonBackend(object):
     There the frame for the web page is shrunk on the GPU to `display_width`.
 
     After every read(): `last_detections` lists everything the network found as
-    (class name, confidence, (left, top, right, bottom) normalized) at or above
-    min_conf, `weak` the cats it found below min_conf (only with weak_conf), `window`
-    the part of the picture that was looked at (None: all of it), and `timing` holds
-    moving averages in milliseconds for capture / detect / convert.
+    (class name, confidence, (left, top, right, bottom) normalized) that counts, `weak` the
+    cats it found below min_conf (only with weak_conf), `animals` other animals it may have
+    taken for the cat, `window` the part of the picture the zones are in (None: all of it),
+    `roi` the window around the followed cat (None: not following), `tracking` whether a cat is
+    being followed, and `timing` holds moving averages in milliseconds for capture / detect /
+    convert.
     """
 
     ROTATE_FLAG = {0: "none", 90: "clockwise", 180: "rotate-180", 270: "counterclockwise"}
@@ -238,7 +265,7 @@ class JetsonBackend(object):
     def __init__(self, source="/dev/video0", network="ssd-mobilenet-v2",
                  min_conf=0.4, width=640, height=480, rate=30, rotate=0,
                  sensor_mode=3, sensor_width=1640, sensor_height=1232,
-                 interpolation=CsiCapture.INTERPOLATION,
+                 interpolation=CsiCapture.INTERPOLATION, exposure_ms=0, gain_max=0, tnr=True,
                  display_width=640, capture_timeout=500, reopen_after=10, watchdog=20,
                  detector=None):
         if rotate not in self.ROTATE_FLAG:
@@ -249,14 +276,15 @@ class JetsonBackend(object):
             raise ValueError("detector type must be 'ssd' or 'yolo'")
         inference, utils = _jetson_modules(need_inference=(kind == "ssd"))
         self.utils = utils
-        self.net = self.yolo = self.engine = None
+        self.net = self.yolo = self.engine = self.finder = None
         self.min_conf = det.get("min_conf", min_conf)
         self.zoom = bool(det.get("zoom", True))
-        self.zoom_margin = det.get("zoom_margin", 0.08)
-        self.zoom_min = det.get("zoom_min", 0.3)
         max_fps = float(det.get("max_fps", 0) or 0)
         self.detect_interval = 1.0 / max_fps if max_fps > 0 else 0.0
+        track_fps = float(det.get("track_fps", 10) or 0)
+        self.track_interval = 1.0 / track_fps if track_fps > 0 else self.detect_interval
         self.fresh = True            # did the last read() run the detector?
+        self.tracking = False        # is a cat being followed?
         self._detected_at = 0.0
         self._last_result = (None, None)
         if kind == "ssd":
@@ -264,12 +292,27 @@ class JetsonBackend(object):
         else:
             if _cv2() is None:
                 raise RuntimeError("OpenCV (cv2) is needed for the YOLO detector")
-            from .yolo import YoloTrt, CAT
+            from .finder import ANIMALS, CatFinder
+            from .yolo import YoloTrt, CAT, COCO
             weak = det.get("weak_conf")
             conf = self.min_conf if weak is None else min(self.min_conf, weak)
+            track_conf = det.get("track_conf", 0.15)
+            cat_like = [n for n in det.get("cat_like", []) if n in COCO]
+            wanted = {CAT} | set(COCO.index(n) for n in ANIMALS) | set(COCO.index(n) for n in cat_like)
+            class_ids = None if det.get("all_classes") else tuple(sorted(wanted))
             self.engine = det["engine"]
-            self.yolo = YoloTrt(det["engine"], utils, conf=conf, iou=det.get("iou", 0.5),
-                                class_ids=None if det.get("all_classes") else (CAT,))
+            self.yolo = YoloTrt(det["engine"], utils, conf=conf, iou=det.get("iou", 0.5), class_ids=class_ids)
+            follower = None
+            if det.get("track_engine"):
+                follower = YoloTrt(det["track_engine"], utils, conf=min(conf, track_conf),
+                                   iou=det.get("iou", 0.5), class_ids=class_ids)
+            self.finder = CatFinder(
+                self.yolo, follower, min_conf=self.min_conf, cat_names=["cat"] + cat_like,
+                animal_conf=det.get("animal_conf", 0.15), zoom=self.zoom,
+                zoom_margin=det.get("zoom_margin", 0.08), zoom_min=det.get("zoom_min", 0.3),
+                track=bool(det.get("track", True)), track_conf=track_conf,
+                track_scale=det.get("track_scale", 2.6), track_min=det.get("track_min", 0.2),
+                max_miss=det.get("track_miss", 4))
         self.source = source
         self.argv = ["--input-width=%d" % width, "--input-height=%d" % height,
                      "--input-rate=%d" % rate,
@@ -285,9 +328,9 @@ class JetsonBackend(object):
         self.timing = {}
         self.last_detections = []
         self.weak = []
-        self.window = None
-        self._zones = []
-        self._window_shape = None
+        self.animals = []
+        self.window = None           # part of the picture the zones are in (what the zone editor shows)
+        self.roi = None              # window around the cat that is followed
         self._small = None
         self._last_warn = 0.0
         self._last_frame = time.time()
@@ -299,7 +342,8 @@ class JetsonBackend(object):
                                   sensor_mode=sensor_mode,
                                   sensor_size=(sensor_width, sensor_height),
                                   size=(width, height), rate=rate, rotate=rotate,
-                                  interpolation=interpolation)
+                                  interpolation=interpolation, exposure_ms=exposure_ms,
+                                  gain_max=gain_max, tnr=tnr)
         else:
             self._open()
 
@@ -308,7 +352,10 @@ class JetsonBackend(object):
         info = {"type": "yolo" if self.yolo is not None else "ssd", "min_conf": self.min_conf,
                 "zoom": self.zoom, "source": self.source}
         if self.yolo is not None:
-            info.update(engine=self.engine, input=[self.yolo.w, self.yolo.h])
+            info.update(engine=self.engine, input=[self.yolo.w, self.yolo.h],
+                        tracking=self.finder.track is not None,
+                        follow_input=[self.finder.track_yolo.w, self.finder.track_yolo.h],
+                        tracked=self.tracking, roi=self.roi)
         return info
 
     def set_zones(self, zones):
@@ -316,21 +363,11 @@ class JetsonBackend(object):
 
         With the YOLO detector and zoom on, it then only looks at the part of the picture
         the zones are in, which it sees bigger: that is how smaller or more distant cats
-        are found there. Nothing outside that window is detected.
+        are found there. Nothing outside that window is detected (until a cat that was found
+        there is followed: that works wherever it goes).
         """
-        self._zones = list(zones)
-        self._window_shape = None  # worked out again for the next frame
-
-    def _window_for(self, frame):
-        shape = frame.shape[:2]
-        if shape != self._window_shape:
-            self._window_shape = shape
-            self.window = None
-            if self.zoom and self._zones:
-                fh, fw = shape
-                aspect = (self.yolo.w / float(self.yolo.h)) / (fw / float(fh))
-                self.window = watch_window(self._zones, aspect, self.zoom_margin, self.zoom_min)
-        return self.window
+        if self.finder is not None:
+            self.finder.set_zones(zones)
 
     def close(self):
         if self.csi is not None:
@@ -424,38 +461,47 @@ class JetsonBackend(object):
             return None
         img, frame = grabbed
 
-        t0 = time.time()
-        if t0 - self._detected_at < self.detect_interval:
-            self.fresh = False  # not due yet: the picture again, with the result of the last detection
-            return (frame,) + self._last_result
+        now = time.time()
+        following = self.finder is not None and self.finder.following(now)
+        if now - self._detected_at < (self.track_interval if following else self.detect_interval):
+            self.fresh = False  # not due yet: the picture again, the last result moved on to where the cat should be
+            return (frame,) + self._shown(now)
         try:
-            found = self._detect(img, frame)
+            found = self._look(img, frame, now)
         except Exception as e:
             self._warn("detect error: %s" % e)
             return None
-        if self._detected_at:  # the very first detection includes the network's warm-up (seconds)
-            self._tick("detect", t0)
-        self._detected_at = t0
+        if self._detected_at:  # the very first look includes the network's warm-up (seconds)
+            self._tick("detect", now)
+        self._detected_at = now
         self.fresh = True
-        self.last_detections = [d for d in found if d[1] >= self.min_conf]
-        self.weak = [d for d in found if d[1] < self.min_conf and d[0] == "cat"]
-
-        best = None
-        for name, conf, box in self.last_detections:
-            if name == "cat" and (best is None or conf > best[0]):
-                best = (conf, box)
-        if best is None:
+        self.last_detections, self.weak, self.animals = found.strong, found.weak, found.animals
+        self.tracking = self.finder is not None and self.finder.following(time.time())
+        if found.cat is None:
             self._last_result = (None, None)
         else:
-            box = best[1]
+            box = found.cat[2]
             self._last_result = (((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), box)
         return (frame,) + self._last_result
 
-    def _detect(self, img, frame):
-        """-> [(class name, confidence, (left, top, right, bottom) normalized)]"""
-        if self.yolo is not None:
-            return self.yolo.detect(frame, self._window_for(frame))
+    def _shown(self, now):
+        """(centre, box) to hand out between two looks: the last result moved on to where the followed cat should be."""
+        point, box = self._last_result
+        expected = self.finder.expected_box(now) if self.finder is not None and box is not None else None
+        if expected is None:
+            return point, box
+        return ((expected[0] + expected[2]) / 2, (expected[1] + expected[3]) / 2), expected
+
+    def _look(self, img, frame, now):
+        """One look at the picture -> finder.Found"""
+        if self.finder is not None:
+            self.window = self.finder.zone_window(frame.shape[:2])
+            found = self.finder.find(frame, now)
+            self.roi = self.finder.roi
+            return found
         w, h = img.width, img.height
-        return [(self.net.GetClassDesc(d.ClassID), d.Confidence,
-                 (d.Left / w, d.Top / h, d.Right / w, d.Bottom / h))
+        dets = [(self.net.GetClassDesc(d.ClassID), d.Confidence, (d.Left / w, d.Top / h, d.Right / w, d.Bottom / h))
                 for d in self.net.Detect(img, overlay="none")]
+        sure = [d for d in dets if d[0] == "cat" and d[1] >= self.min_conf]
+        return Found(max(sure, key=lambda d: d[1]) if sure else None,
+                     [d for d in dets if d[1] >= self.min_conf])

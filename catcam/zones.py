@@ -158,6 +158,30 @@ def watch_window(zones, aspect=1.0, margin=0.05, min_size=0.3, max_area=0.72):
     return (left, top, left + w, top + h)
 
 
+def window_around(box, aspect=1.0, scale=2.6, min_size=0.2, max_area=0.72):
+    """The part of the picture to look at to follow something that is at `box` (l, t, r, b).
+
+    Centred on the box, `scale` times as wide as the box needs (room to move between two looks),
+    at least `min_size` of the picture wide, grown to `aspect` (see watch_window) and moved inside
+    the picture. None when that is most of the picture anyway: then look at all of it.
+    """
+    if aspect <= 0:
+        return None
+    cx, cy = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
+    bw, bh = max(box[2] - box[0], 1e-3), max(box[3] - box[1], 1e-3)
+    w = max(scale * max(bw, bh * aspect), min_size)
+    h = w / aspect
+    if w > 1.0:
+        w, h = 1.0, 1.0 / aspect
+    if h > 1.0:
+        w, h = aspect, 1.0
+    if w * h > max_area:
+        return None
+    left = min(max(cx - w / 2.0, 0.0), 1.0 - w)
+    top = min(max(cy - h / 2.0, 0.0), 1.0 - h)
+    return (left, top, left + w, top + h)
+
+
 class ZoneTracker(object):
     """Turns a noisy per-frame cat position into stable events.
 

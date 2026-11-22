@@ -70,6 +70,7 @@ class Shared(object):
         self._zone_request = None
         self._sample_request = False
         self._sample_result = None
+        self._burst = None         # [pictures still to keep, seconds between them, monotonic time of the next]
 
     # -- written by the main loop
 
@@ -113,6 +114,26 @@ class Shared(object):
         with self.cond:
             self._sample_result = name or ""
             self.cond.notify_all()
+
+    def request_burst(self, count, every):
+        """Keep `count` pictures, one every `every` seconds, starting now (for a cat that will not keep still)."""
+        with self.cond:
+            self._burst = [int(count), float(every), 0.0]
+
+    def burst_due(self):
+        """True when it is time for the next picture of a burst; it then counts as kept."""
+        with self.cond:
+            burst = self._burst
+            if not burst:
+                return False
+            now = time.monotonic()
+            if now < burst[2]:
+                return False
+            burst[0] -= 1
+            burst[2] = now + burst[1]
+            if burst[0] <= 0:
+                self._burst = None
+            return True
 
     # -- used by the HTTP threads
 
@@ -476,12 +497,20 @@ def _make_handler(ctx):
                 shared.debug = bool(body.get("on"))
                 return self._json(200, {"ok": True, "debug": shared.debug})
             if path == "/api/sample":
-                return self._keep_sample()
+                return self._keep_sample(body)
             self._save_zones(body)
 
-        def _keep_sample(self):
+        def _keep_sample(self, body):
             if not ctx.samples:
                 return self._json(404, {"error": "samples are switched off"})
+            if "burst" in body:  # many pictures one after another: answer at once, the loop does the work
+                count, every = body.get("burst"), body.get("every", 0.5)
+                numbers = (int, float)
+                if (isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 120
+                        or isinstance(every, bool) or not isinstance(every, numbers) or not 0.2 <= every <= 10):
+                    return self._json(400, {"error": "burst: 1 to 120 pictures, every 0.2 to 10 seconds"})
+                shared.request_burst(count, every)
+                return self._json(200, {"ok": True, "burst": count, "every": every, "seconds": round(count * every, 1)})
             name = shared.request_sample(timeout=4.0)
             if not name:
                 return self._json(503, {"error": "没有摄像头画面，没能保存"})

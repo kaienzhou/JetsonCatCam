@@ -3,7 +3,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from catcam.zones import Zone, ZoneTracker, parse_zones, point_in_polygon, watch_window
+from catcam.zones import Zone, ZoneTracker, parse_zones, point_in_polygon, watch_window, window_around
 
 SQUARE = [(0, 0), (1, 0), (1, 1), (0, 1)]
 
@@ -122,6 +122,36 @@ class WatchWindowTest(unittest.TestCase):
 
     def test_no_zones_no_window(self):
         self.assertIsNone(watch_window([]))
+
+
+class WindowAroundTest(unittest.TestCase):
+    def test_it_is_centred_on_the_box_and_a_few_boxes_wide(self):
+        l, t, r, b = window_around((0.45, 0.45, 0.55, 0.55), scale=3.0, min_size=0.1)
+        self.assertAlmostEqual((l + r) / 2, 0.5)
+        self.assertAlmostEqual((t + b) / 2, 0.5)
+        self.assertAlmostEqual(r - l, 0.3)
+        self.assertAlmostEqual(b - t, 0.3)
+
+    def test_a_small_box_still_gets_a_window_of_min_size(self):
+        l, t, r, b = window_around((0.5, 0.5, 0.52, 0.52), scale=2.6, min_size=0.2)
+        self.assertAlmostEqual(r - l, 0.2)
+
+    def test_it_is_moved_inside_the_picture(self):
+        l, t, r, b = window_around((0.0, 0.9, 0.1, 1.0), scale=3.0, min_size=0.1)
+        self.assertEqual((l, b), (0.0, 1.0))
+        self.assertAlmostEqual(r - l, 0.3)
+
+    def test_the_aspect_is_kept_and_a_tall_box_makes_the_window_wider(self):
+        l, t, r, b = window_around((0.4, 0.3, 0.5, 0.6), aspect=4 / 3.0, scale=2.0, min_size=0.1)
+        self.assertAlmostEqual((r - l) / (b - t), 4 / 3.0)
+        self.assertGreaterEqual(b - t, 0.3 * 2.0 - 1e-9)             # twice the height of the box
+
+    def test_a_big_box_means_look_at_everything(self):
+        self.assertIsNone(window_around((0.1, 0.1, 0.9, 0.9)))
+        self.assertIsNone(window_around((0.3, 0.3, 0.7, 0.7), scale=2.6))
+
+    def test_nonsense_aspect(self):
+        self.assertIsNone(window_around((0.4, 0.4, 0.5, 0.5), aspect=0))
 
 
 class SetZonesTest(unittest.TestCase):

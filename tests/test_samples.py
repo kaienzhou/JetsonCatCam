@@ -139,6 +139,26 @@ class SampleWebTest(WebTestCase):
         self.main_loop(answer=False)
         self.assertEqual(self.req("POST", "/api/sample", {}, cookie=self.cookie)[0], 503)
 
+    def test_a_burst_is_started_at_once_and_the_loop_takes_the_pictures(self):
+        status, _, body = self.req("POST", "/api/sample", {"burst": 3, "every": 0.2}, cookie=self.cookie)
+        got = json.loads(body.decode("utf-8"))
+        self.assertEqual((status, got["burst"], got["seconds"]), (200, 3, 0.6))
+        taken = []
+        deadline = time.time() + 3
+        while len(taken) < 3 and time.time() < deadline:
+            if self.shared.burst_due():
+                taken.append(time.time())
+            time.sleep(0.01)
+        self.assertEqual(len(taken), 3)
+        self.assertGreaterEqual(taken[1] - taken[0], 0.18)         # one every 0.2 s
+        self.assertFalse(self.shared.burst_due())                  # that was all of it
+
+    def test_bad_bursts_are_refused(self):
+        for bad in ({"burst": 0}, {"burst": 500}, {"burst": "many"}, {"burst": True},
+                    {"burst": 5, "every": 0.01}, {"burst": 5, "every": "x"}):
+            self.assertEqual(self.req("POST", "/api/sample", bad, cookie=self.cookie)[0], 400, bad)
+        self.assertFalse(self.shared.burst_due())
+
     def test_samples_need_a_login(self):
         self.assertEqual(self.req("POST", "/api/sample", {})[0], 401)
         self.assertEqual(self.req("GET", "/api/samples")[0], 401)
@@ -199,6 +219,13 @@ class SampleLoopTest(unittest.TestCase):
         self.assertEqual(info["window"], [0.25, 0.25, 0.75, 0.75])
         self.assertEqual(info["detector"], {"engine": "m.engine"})
         self.assertEqual(info["zones"][0]["name"], "all")
+
+    @unittest.skipUnless(cv2 is not None and np is not None, "needs OpenCV and numpy")
+    def test_a_burst_keeps_one_picture_after_the_other(self):
+        self.shared.request_burst(3, 0.02)
+        backend = CountingBackend([(np.zeros((48, 64, 3), np.uint8), (0.5, 0.5), (0.4, 0.4, 0.6, 0.6))], work=0.01)
+        self.run_loop(backend, 30, samples=self.samples)     # 0.3 s: time for three pictures 20 ms apart
+        self.assertEqual(self.samples.count(), 3)
 
     def test_without_samples_a_request_is_left_alone(self):
         self.shared._sample_request = True
