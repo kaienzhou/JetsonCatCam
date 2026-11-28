@@ -48,6 +48,15 @@ class PasteTest(unittest.TestCase):
         self.assertLessEqual(cx, 200 - 24)
         self.assertLessEqual(cy, 100 - 12)
 
+    def test_more_places_start_with_the_usual_three_and_stay_inside_the_picture(self):
+        self.assertEqual(self.tool.places(3), self.tool.PLACES)
+        many = self.tool.places(12)
+        self.assertEqual(len(many), 12)
+        self.assertEqual(many[:3], self.tool.PLACES)
+        self.assertEqual(many, self.tool.places(12))              # the same every time: tables stay comparable
+        for x, y in many:
+            self.assertTrue(0.1 <= x <= 0.9 and 0.3 <= y <= 0.9)
+
     def test_window_is_centred_on_the_cat_and_has_the_size_of_the_network_input(self):
         img = np.zeros((100, 200, 3), np.uint8)
         img[48:52, 98:102] = 255                          # a marker at the centre

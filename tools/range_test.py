@@ -19,7 +19,10 @@ cat instead of the whole picture (scale = network pixels per sensor pixel, 1 = n
 shrinking). It shows what zooming in on a zone could gain.
 
 An <engine> ending in .onnx is run with onnxruntime, so everything here also works on a
-normal computer (slower, but nothing else is needed than the .onnx files). --blur 0,16,32
+normal computer (slower, but nothing else is needed than the .onnx files). One ending in .rknn
+(tools/convert_rknn.py) runs on the NPU of a Rockchip board. On a PC with rknn-toolkit2,
+"<model>.onnx@fp16" and "<model>.onnx@int8=<calibration list>" run the simulator of the NPU
+(tools/rknn_sim.py): that is how to see what 8-bit numbers cost before there is a board. --blur 0,16,32
 repeats the test with the cat smeared by that many sensor pixels sideways, like a cat that
 moves while the shutter is open (the room stays sharp, the camera does not move).
 
@@ -43,6 +46,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 PLACES = [(0.30, 0.62), (0.50, 0.70), (0.72, 0.55)]  # where the cat's centre goes (x, y of the picture)
 
 
+def places(n):
+    """n places for the cat: the three above, then (from n = 4 on) more at fixed pseudo-random spots,
+    so that a table cell is made of more tries and a single scene flipping does not move it."""
+    rng = np.random.RandomState(7)
+    return PLACES[:n] + [(rng.uniform(0.15, 0.85), rng.uniform(0.35, 0.85)) for _ in range(n - len(PLACES))]
+
+
 def cut_out(path, det):
     """The cat in a photo: a tight crop around the biggest 'cat' box, or the whole photo."""
     img = cv2.imread(path)
@@ -63,10 +73,21 @@ def cut_out(path, det):
 
 
 def make_detector(path, conf, iou):
-    """A YOLO detector for an .onnx file (onnxruntime, any computer) or a TensorRT engine (Jetson)."""
-    from catcam.yolo import OnnxYolo, YoloTrt
+    """A YOLO detector for an .onnx file (onnxruntime, any computer), an .rknn file (the NPU of a Rockchip
+    board, or - on a PC with rknn-toolkit2 - its simulator) or a TensorRT engine (Jetson)."""
+    from catcam.yolo import OnnxYolo, RknnYolo, YoloTrt
+    if "@" in path:  # "model.onnx@int8=calibration list": the RKNN simulator (PC), see tools/rknn_sim.py
+        import rknn_sim
+        model, quant, dataset, hybrid = rknn_sim.parse_spec(path)
+        return rknn_sim.make_sim(model, quant, dataset, hybrid, conf=conf, iou=iou)
     if path.endswith(".onnx"):
         return OnnxYolo(path, conf=conf, iou=iou)
+    if path.endswith(".rknn"):
+        try:
+            return RknnYolo(path, conf=conf, iou=iou)
+        except ImportError:
+            raise SystemExit("a .rknn file runs on the NPU of a board; on a PC use the simulator instead: "
+                             "<model>.onnx@fp16 or <model>.onnx@int8=<calibration list>")
     try:
         import jetson.utils as utils
     except ImportError:
@@ -139,8 +160,11 @@ def main():
     ap.add_argument("--blur", default="0", help="sideways smear of the cat in sensor pixels, comma separated "
                                                "(a moving cat; 0 = standing still)")
     ap.add_argument("--iou", type=float, default=0.5)
+    ap.add_argument("--places", type=int, default=3,
+                    help="places for each cat in the picture (default 3; more tries per table cell, less noise)")
     args = ap.parse_args()
     blurs = [int(v) for v in args.blur.split(",")]
+    spots = places(args.places)
 
     sw, sh = [int(v) for v in args.sensor.lower().split("x")]
     bg = cv2.imread(args.background)
@@ -156,7 +180,9 @@ def main():
     pipes = []  # (label, frame size or None for a window, window scale or shrink filter, engine)
     for spec in args.pipe:
         kind, _, engine = spec.partition(":")
-        name = os.path.basename(engine).replace("yolov8n_", "").replace(".fp16.engine", "").replace(".onnx", "")
+        shown, _, how = engine.partition("@")   # the simulator: model.onnx@int8=list -> "768x1024 int8"
+        name = (os.path.basename(shown).replace("yolov8n_", "").replace(".fp16.engine", "")
+                .replace(".onnx", "").replace(".rknn", "")) + (" " + how.partition("=")[0] if how else "")
         if kind.startswith("win@"):
             pipes.append(("window x%s %s" % (kind[4:], name), None, float(kind[4:]), engine))
         else:
@@ -181,7 +207,7 @@ def main():
         for f in fractions:
             row = []
             for _, crop in crops:
-                for place in PLACES:
+                for place in spots:
                     scene, centre = paste(bg, crop, f, place, blur)
                     row.append((degrade(scene, rng) if args.degrade else scene, centre))
             scenes[blur].append(row)
@@ -203,7 +229,7 @@ def main():
                 cells.append("%5.2f (%3d%%)" % (sum(scores) / len(scores), round(hit * 100)))
             tail = ""
             if blur == blurs[0]:  # nothing pasted: should stay low
-                nothing = max(best_cat(det, frame_of(empty[0], (int(sw * x), int(sh * y)))) for x, y in PLACES)
+                nothing = max(best_cat(det, frame_of(empty[0], (int(sw * x), int(sh * y)))) for x, y in spots)
                 tail = "   (empty room: %.2f)" % nothing
             row_label = label + (" blur %dpx" % blur if len(blurs) > 1 or blur else "")
             print("%-34s" % row_label + "".join("%12s" % c for c in cells) + tail)

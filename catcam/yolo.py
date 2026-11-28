@@ -9,7 +9,16 @@ scores (sigmoid already applied, no objectness).
 
 Input and output live in CUDA mapped (zero-copy) memory allocated through jetson-utils,
 so no pycuda is needed.
+
+Two more ways to run the same network, behind the same detect(): OnnxYolo (onnxruntime, any
+computer) and RknnYolo (the NPU of Rockchip chips such as the RK3588; the network ends at the
+head convolutions and decode_split does the rest on the CPU, see docs/rockchip.md).
 """
+import json
+import math
+import os
+import re
+
 import numpy as np
 
 COCO = [
@@ -68,14 +77,65 @@ def decode(out, conf=0.4, iou=0.5, class_ids=None):
         ids = np.asarray(class_ids)[rows[:, idx].argmax(axis=0)]
     cx, cy, w, h = out[0, idx], out[1, idx], out[2, idx], out[3, idx]
     boxes = np.stack([cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0], axis=1)
-    sc, cls = best[idx], ids
+    return suppress(boxes, best[idx], ids, iou)
+
+
+def suppress(boxes, scores, classes, iou_thr):
+    """Candidates -> [(class_id, score, (x1, y1, x2, y2))], best first, overlaps removed within each class only."""
     found = []
-    for c in np.unique(cls):  # suppress overlaps within each class only
-        m = np.nonzero(cls == c)[0]
-        for k in nms(boxes[m], sc[m], iou):
-            found.append((int(c), float(sc[m[k]]), tuple(float(v) for v in boxes[m[k]])))
+    for c in np.unique(classes):
+        m = np.nonzero(classes == c)[0]
+        for k in nms(boxes[m], scores[m], iou_thr):
+            found.append((int(c), float(scores[m[k]]), tuple(float(v) for v in boxes[m[k]])))
     found.sort(key=lambda d: -d[1])
     return found
+
+
+def decode_split(outputs, size, conf=0.4, iou=0.5, class_ids=None, reg_max=16):
+    """Boxes of a YOLOv8 whose graph ends at the convolutions of its detection head (tools/convert_rknn.py).
+
+    A network on an NPU is kept to what the NPU does well: it ends after the six 1x1 convolutions of the
+    head, and this turns their output into boxes on the CPU. outputs: those six tensors, any order, each
+    (1, C, H, W) or (C, H, W). Per grid level one has 4 * reg_max channels - for the left, top, right and
+    bottom side of the box a distribution over reg_max bins, the distance to that side in grid cells - and
+    one has a channel per class, before the sigmoid. size: (height, width) of the network input.
+
+    Same result as decode() on the full network: [(class_id, score, (x1, y1, x2, y2))] in input pixels, best
+    first. Only the grid cells that can hold a wanted class above conf are looked at (about all of them are
+    not), and the sigmoid is only taken of those: sigmoid(x) >= conf is x >= log(conf / (1 - conf)).
+    """
+    conf = min(max(conf, 1e-6), 1.0 - 1e-6)
+    limit = math.log(conf / (1.0 - conf))
+    wanted = None if class_ids is None else [int(c) for c in class_ids]
+    levels = {}
+    for out in outputs:
+        out = np.asarray(out)
+        if out.ndim == 4:
+            out = out[0]
+        levels.setdefault(out.shape[1:], {})["box" if out.shape[0] == 4 * reg_max else "cls"] = out
+    bins = np.arange(reg_max, dtype=np.float32)[None, :, None]
+    boxes, scores, classes = [], [], []
+    for (h, w), level in sorted(levels.items(), reverse=True):
+        if "box" not in level or "cls" not in level:
+            raise ValueError("grid %dx%d: need one box and one class tensor, got %s" % (h, w, sorted(level)))
+        logits = level["cls"] if wanted is None else level["cls"][wanted]
+        ys, xs = np.nonzero(logits.max(axis=0) >= limit)
+        if not ys.size:
+            continue
+        cand = logits[:, ys, xs]                                    # (classes, candidates)
+        best = cand.argmax(axis=0)
+        scores.append(1.0 / (1.0 + np.exp(-cand[best, np.arange(best.size)])))
+        classes.append(best if wanted is None else np.asarray(wanted)[best])
+        dfl = level["box"][:, ys, xs].astype(np.float32).reshape(4, reg_max, -1)
+        dfl = np.exp(dfl - dfl.max(axis=1, keepdims=True))          # softmax over the bins
+        dist = (dfl * bins).sum(axis=1) / dfl.sum(axis=1)           # (4, candidates): l, t, r, b in cells
+        sy, sx = size[0] / float(h), size[1] / float(w)
+        cx, cy = xs + 0.5, ys + 0.5
+        boxes.append(np.stack([(cx - dist[0]) * sx, (cy - dist[1]) * sy,
+                               (cx + dist[2]) * sx, (cy + dist[3]) * sy], axis=1))
+    if not boxes:
+        return []
+    return suppress(np.concatenate(boxes), np.concatenate(scores), np.concatenate(classes), iou)
 
 
 def letterbox_params(fw, fh, w, h):
@@ -121,9 +181,17 @@ class YoloBase(object):
 
     names = COCO
 
+    def _prepare(self, img):
+        """The letterboxed BGR picture (h, w, 3) uint8 -> what the network takes: (1, 3, h, w) float32 RGB 0..1."""
+        return self.cv2.dnn.blobFromImage(img, 1.0 / 255.0, (self.w, self.h), swapRB=True, crop=False)
+
     def _infer(self, blob):
-        """(1, 3, h, w) float32 RGB 0..1 -> output of the network as (4 + classes, anchors)."""
+        """What _prepare made -> output of the network, normally (4 + classes, anchors)."""
         raise NotImplementedError
+
+    def _decode(self, out):
+        """Output of the network -> [(class id, score, (x1, y1, x2, y2) in input pixels)], best first."""
+        return decode(out, self.conf, self.iou, self.class_ids)
 
     def detect(self, frame, window=None):
         """frame: BGR uint8 (h, w, 3) -> [(class name, score, (l, t, r, b) normalized to the frame)].
@@ -150,9 +218,8 @@ class YoloBase(object):
             canvas = np.full((self.h, self.w, 3), 114, np.uint8)
             canvas[dy:dy + nh, dx:dx + nw] = img
             img = canvas
-        blob = cv2.dnn.blobFromImage(img, 1.0 / 255.0, (self.w, self.h), swapRB=True, crop=False)
         results = []
-        for cid, score, box in decode(self._infer(blob), self.conf, self.iou, self.class_ids):
+        for cid, score, box in self._decode(self._infer(self._prepare(img))):
             box = to_frame(box, fw, fh, scale, dx, dy)
             results.append((self.names[cid], score, from_window(box, window) if window else box))
         return results
@@ -234,3 +301,73 @@ class YoloTrt(YoloBase):
         # all classes: one bulk copy out of the mapped memory is much faster than letting
         # numpy walk over it; cat only: reading a single row straight from it is cheapest
         return np.array(self.view_out) if self.class_ids is None else self.view_out
+
+
+def read_meta(model_path):
+    """What tools/convert_rknn.py wrote next to a .rknn file (<file>.rknn.json): at least "input": [1, 3, h, w].
+    Without that file the h x w in the file name does it (yolov8n_768x1024.int8.rknn: 768 high, 1024 wide)."""
+    try:
+        with open(model_path + ".json") as f:
+            return json.load(f)
+    except (IOError, OSError, ValueError):
+        pass
+    found = re.search(r"(\d+)x(\d+)", os.path.basename(model_path))
+    if not found:
+        raise RuntimeError("%s.json is missing and the file name has no HxW in it, so the size of the "
+                           "network input is not known" % model_path)
+    return {"input": [1, 3, int(found.group(1)), int(found.group(2))]}
+
+
+class RknnYolo(YoloBase):
+    """YOLOv8 on the NPU of a Rockchip chip (RK3588: Orange Pi 5, Radxa Rock 5 ...) with rknn-toolkit-lite2.
+
+    The .rknn file comes from tools/convert_rknn.py: the network ends after the six convolutions of its
+    detection head and decode_split turns those into boxes on the CPU. The picture goes in as it is (uint8
+    RGB): the division by 255 is part of the model. core_mask: "auto", "0", "1", "2", "0_1" or "0_1_2", the
+    NPU cores to use (RK3588 has three; a second model can run on another core at the same time).
+
+    On a PC the simulator of the full rknn-toolkit2 can stand in for the NPU (slow, but it computes what
+    the NPU computes, so accuracy can be judged before there is a board): see around() and
+    tools/rknn_sim.py. The simulator cannot open a finished .rknn file, it has to build the model itself.
+    """
+
+    def __init__(self, rknn_path, conf=0.4, iou=0.5, class_ids=(CAT,), core_mask="auto"):
+        from rknnlite.api import RKNNLite
+        meta = read_meta(rknn_path)
+        rknn = RKNNLite(verbose=False)
+        if rknn.load_rknn(rknn_path) != 0:
+            raise RuntimeError("cannot load %s" % rknn_path)
+        if rknn.init_runtime(core_mask=getattr(RKNNLite, "NPU_CORE_" + core_mask.upper().replace("-", "_"))) != 0:
+            raise RuntimeError("cannot start the NPU runtime for %s (is the rknpu driver there, does librknnrt.so "
+                               "have the same version as the toolkit that made the model?)" % rknn_path)
+        self._setup(rknn, meta["input"][2:], conf, iou, class_ids, int(meta.get("reg_max", 16)))
+
+    @classmethod
+    def around(cls, rknn, size, conf=0.4, iou=0.5, class_ids=(CAT,), reg_max=16):
+        """A detector around anything that already runs the model and has inference(inputs=[picture]) ->
+        the six head tensors, like the simulator of rknn-toolkit2. size: (h, w) of the network input."""
+        det = cls.__new__(cls)
+        det._setup(rknn, size, conf, iou, class_ids, reg_max)
+        return det
+
+    def _setup(self, rknn, size, conf, iou, class_ids, reg_max):
+        import cv2
+        self.cv2 = cv2
+        self.rknn = rknn
+        self.h, self.w = int(size[0]), int(size[1])
+        self.conf = conf
+        self.iou = iou
+        self.class_ids = list(class_ids) if class_ids else None
+        self.reg_max = reg_max
+
+    def _prepare(self, img):
+        return self.cv2.cvtColor(img, self.cv2.COLOR_BGR2RGB)[None]     # (1, h, w, 3): the toolkit wants NHWC
+
+    def _infer(self, img):
+        return self.rknn.inference(inputs=[img])
+
+    def _decode(self, outputs):
+        return decode_split(outputs, (self.h, self.w), self.conf, self.iou, self.class_ids, self.reg_max)
+
+    def close(self):
+        self.rknn.release()
