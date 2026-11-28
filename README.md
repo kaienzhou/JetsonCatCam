@@ -6,7 +6,10 @@
 - 猫进入或离开区域时记录事件，进入时还会留一张照片，可推送到手机
 - **历史记录**：每天各区域停留多久、一天里什么时候在哪、每次出现的照片，可导出 CSV
 - 要**访问口令**才能看；网页可以添加到手机主屏幕，当 App 用
-- 检测用 COCO 预训练模型（含 `cat` 类），**不需要自己训练**：默认的 jetson-inference `ssd-mobilenet-v2`，或精度更好的 YOLOv8n（TensorRT）
+- 检测用 COCO 预训练模型（含 `cat` 类），**不需要自己训练**：默认的 jetson-inference `ssd-mobilenet-v2`，或精度更好的 YOLOv8n（TensorRT）；想更懂你家的猫，也可以用相机攒下的画面[自己训练并部署模型](docs/tutorial/05-train.md)
+
+**想学怎么做？** [docs/tutorial/](docs/tutorial/README.md) 是一套完整的教程：从在电脑上用模拟摄像头跑起来、在板子上使用，到读懂代码，
+再到攒数据、训练、导出、在 Jetson 上编译 TensorRT 引擎并上线，每一步都带着可以运行的命令和实测的输出。也适合做课程的案例（有[教师指南](docs/tutorial/teacher-guide.md)）。
 
 ## 状态
 
@@ -19,9 +22,11 @@
 | CSI 摄像头采集（OpenCV + GStreamer） | 真机验证：30 帧/秒，连续运行稳定 |
 | 检测：ssd-mobilenet-v2 | 真机验证：约 21 帧/秒；猫要占画面宽度约四分之一以上才可靠 |
 | 检测：YOLOv8n（TensorRT） | 真机验证：384×512 / 576×768 / 768×1024 三种引擎，整帧约 40 / 72 / 122 ms。旧默认在 3 米处只有约 30% 的试验认得出；换大引擎、只看区域并放大后，3～5 米能到 50%～100%，见"识别距离"（这是把猫的照片贴进房间画面测的，还没用真猫在 3 米以外验证）。640×480 满载约 3 分钟后板子曾掉电复位（疑似供电，未完全确认），见"供电" |
+| 检测：Rockchip RK3588 的 NPU（RKNN） | 模型转换工具、CPU 解码、校准图片生成已完成，在 NPU 模拟器里和浮点结果对过；还没在真板子上跑过，见 [docs/rockchip.md](docs/rockchip.md) |
 | 检测诊断、保存样本 | 已完成：网页上打开诊断可看到模型的判断，「存一张样本」「连拍 20 秒」存原始画面和模型的判断 |
 | 找到猫后贴着追、曝光上限 | 逻辑和板子上的耗时已验证；用贴图的模拟猫验证了效果（见"猫在动、背对镜头时"），还没用真猫在 3 米以外验证 |
 | 开机自启（systemd）+ 关桌面 | 真机验证：断电重启后自己起来，见"开机自启" |
+| 教程（[docs/tutorial/](docs/tutorial/README.md)） | 已写完：使用、原理、训练、部署、练习、教师指南。命令和输出都实测过：电脑上（模拟相机、全新环境里的安装、训练、导出、评估；GPU 和 CPU 训练都跑过），板子上（全部测试在 Python 3.6 上通过；第 6 章的建引擎、冒烟测试、测速、板子上评估、新旧引擎切换试验都在 Nano 2GB 上走过一遍）。**还没做的：用真猫、真实画面训练一轮、上线并观察**——教程里训练和部署用的是合成的练习数据，只用于验证流程，没有上线 |
 | 外壳、产品化镜像 | 未开始 |
 
 ## 在 Jetson 上运行
@@ -145,12 +150,22 @@ YOLO 的可选项：
 
    ```bash
    sudo systemctl stop catcam              # 先停掉服务，让编译独占内存和 GPU
-   bash tools/build_engine.sh 768x1024     # 384x512 约 10 分钟，576x768 约 13 分钟，768x1024 要 20 分钟以上
+   bash tools/build_engine.sh 768x1024     # 实测（Nano 2GB）：384x512 约 10 分钟（584 秒），576x768 和 768x1024 约 13 分钟（800 秒）
    sudo systemctl start catcam
    ```
 3. 冒烟测试：`python3 tools/smoke_detect.py --engine models/yolov8n_384x512.fp16.engine <图片>`；测速：`python3 tools/bench_yolo.py <引擎> --frame 640x480`。
 
 输入尺寸都是 3:4，和摄像头 4:3 的画面一致，不需要补边。输入越大，越远、越小的猫越认得出来，但耗时按像素数增长，见下面的"识别距离"。
+
+**用自己训练的模型**：训练、数据集和评估的工具和完整流程见[教程第 5、6 章](docs/tutorial/README.md)。导出和编译时告诉脚本权重在哪、文件叫什么
+（类别表必须还是 COCO 的 80 类，程序才不用改）：
+
+```bash
+WEIGHTS=runs/detect/cat1/weights/best.pt NAME=cat1 SIZES="384x512 768x1024" bash tools/export_yolo.sh   # 电脑
+bash tools/build_engine.sh 384x512 cat1                                                                   # 板子：models/cat1_384x512.onnx -> cat1_384x512.fp16.engine
+```
+
+**换了模型，`min_conf` 要重新选**：微调会改变分数的分布，原来的阈值多半不再合适，用 `tools/eval_model.py --conf` 在你的验证集上扫一遍。
 
 ## 识别距离
 
@@ -340,11 +355,16 @@ Jetson Nano 2GB 只有一个 USB-C 供电口，要求 **5V/3A**。供电不够�
 | `camera_soak.py` | 摄像头长时间采集，统计掉帧 |
 | `tint_test.py` | 模拟偏色，看对猫置信度的影响 |
 | `size_test.py` | 猫图缩放贴进画面，测多小还能检到 |
-| `range_test.py` | 把猫图按真实大小贴进你的房间画面，比较各种设置（画面大小、引擎、缩放算法、放大区域）在 2～7 米处的识别率 |
+| `range_test.py` | 把猫图按真实大小贴进你的房间画面，比较各种设置（画面大小、引擎、缩放算法、放大区域）在 2～7 米处的识别率（`--places` 加大每格的试验次数，表格更稳） |
+| `setup_rknn_env.sh`、`convert_rknn.py`、`make_calib.py`、`rknn_sim.py` | Rockchip 路线（见 [docs/rockchip.md](docs/rockchip.md)）：建转换环境；把 ONNX 转成 NPU 用的 `.rknn`（FP16 / INT8）；生成 INT8 量化用的校准图片；在电脑上用 NPU 模拟器看 8 位量化损失了多少（`range_test.py` 的 `模型.onnx@int8=校准列表` 参数） |
 | `track_sim.py` | 让猫图在房间画面里来回走（可调速度、距离、快门），把真实的网络和"找到后贴着看"逐帧跑一遍，比较新旧做法画面上的框压在猫身上的比例 |
 | `bench_yolo.py` | 测一个引擎每一步花多少毫秒、占多少内存 |
 | `power_watch.sh` | 数内核的过流告警（`OC ALARM`），看某种设置把板子的供电压到什么程度 |
-| `export_yolo.sh`、`build_engine.sh` | 在电脑上导出 YOLOv8n 的 ONNX；在板子上把它编成引擎 |
+| `export_yolo.sh`、`build_engine.sh` | 在电脑上导出 YOLOv8n（或你自己训练的权重）的 ONNX；在板子上把它编成引擎 |
+| `make_dataset.py`、`make_demo_dataset.py` | 训练用的数据集：把图片和标签按时间成组分成训练集和验证集（同一段连拍不会被拆开）、写 `data.yaml`；或者用几张照片合成一个不用相机、不用标注的练习数据集 |
+| `eval_model.py`、`label_sheet.py` | 评估：在验证集上并排比较几个模型（找到 / 漏掉 / 误报、召回、精确率、AP50、按猫的大小分档）；把标签和模型的框画成一张拼图，检查标注、看模型错在哪 |
+| `seed_demo.py` | 给模拟相机（`--backend fake`）灌几周编造的历史，让"历史"页有东西可看 |
+| `make_tutorial_gifs.py`、`record_ui.ps1` | 教程里的动图：画出讲原理的三个（跑的是项目自己的 `ZoneTracker` 和 `CatFinder`）；在 Windows 上用无界面 Chrome 录网页操作，再拼成 GIF（用法见脚本开头） |
 | `make_icons.py` | 重画网页 App 的图标（需要 OpenCV，平时不用） |
 
 ## 已知限制
