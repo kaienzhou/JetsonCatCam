@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>套件说明卡</title>
+<style>
+  @page { size: A5; margin: 0; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #d8d8d8; color: #111;
+         font: 9.2pt/1.45 "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+  .hint { width: 148mm; margin: 4mm auto 0; font-size: 9pt; color: #333; }
+  .page { width: 148mm; min-height: 209mm; padding: 8mm 9mm; margin: 5mm auto; background: #fff; }
+  header { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 2pt solid #111; padding-bottom: 1.5mm; }
+  h1 { font-size: 14.5pt; margin: 0; }
+  header span { font-size: 9pt; }
+  h2 { font-size: 10.8pt; margin: 3mm 0 1.2mm; }
+  h2 b { display: inline-block; min-width: 5.2mm; height: 5.2mm; line-height: 5.2mm; margin-right: 1.5mm; text-align: center;
+         border: 1.2pt solid #111; border-radius: 50%; font-size: 8.8pt; }
+  p, ol, ul { margin: 0 0 1mm; }
+  ol, ul { padding-left: 5mm; }
+  li { margin-bottom: .5mm; }
+  .id { display: grid; grid-template-columns: 1fr 1fr; gap: 1.2mm 5mm; border: 1.2pt solid #111; padding: 2mm 3mm; margin-top: 2.5mm; }
+  .id div { display: flex; align-items: flex-end; gap: 2mm; white-space: nowrap; }
+  .id i { flex: 1; border-bottom: .6pt solid #111; font-style: normal; font-family: Consolas, Menlo, monospace; min-height: 4.6mm; }
+  .box { display: flex; flex-wrap: wrap; gap: .8mm 4mm; margin-top: 2.5mm; }
+  code { font-family: Consolas, Menlo, monospace; font-size: 9pt; }
+  pre { margin: 1mm 0 1.2mm; padding: 1.5mm 3mm; border: .6pt solid #777; border-radius: 1.5mm;
+        font: 9pt/1.5 Consolas, Menlo, "Microsoft YaHei", monospace; }
+  .photos { display: grid; grid-template-columns: 1fr 1fr; gap: 3mm; margin-top: 1.5mm; }
+  figure { margin: 0; }
+  .frame { position: relative; height: 36mm; border: .8pt dashed #555; display: flex; align-items: center; justify-content: center;
+           text-align: center; color: #555; font-size: 8.5pt; padding: 2mm; }
+  .frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #fff; }
+  figcaption { font-size: 8.5pt; text-align: center; margin-top: .6mm; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { border: .6pt solid #777; padding: 1mm 2mm; text-align: left; vertical-align: top; }
+  th { white-space: nowrap; }
+  .warn { border: 1.8pt solid #111; padding: 1.8mm 3mm; margin-top: 3mm; }
+  .small { font-size: 8pt; line-height: 1.4; color: #222; }
+  @media print {
+    body { background: none; }
+    .hint { display: none; }
+    .page { margin: 0; break-after: page; }
+    .page:last-of-type { break-after: auto; }
+  }
+</style>
+</head>
+<body>
+<div class="hint">打印：纸张选 A5，边距选"无"，双面。照片：把 photo-ribbon.jpg、photo-board.jpg 放在本文件旁边，刷新页面。</div>
+
+<section class="page">
+  <header><h1>JetsonCatCam 套件 · 快速上手</h1><span>先看完第 1 步再通电</span></header>
+
+  <div class="id">
+    <div>套件编号 <i></i></div>
+    <div>主机名 <i>catcam</i></div>
+    <div>用户名 <i>catcam</i></div>
+    <div>密码 <i></i></div>
+  </div>
+
+  <div class="box">
+    <span>盒内：</span><span>□ Jetson Nano 2GB 开发板</span><span>□ CSI 摄像头和排线</span><span>□ SD 卡（系统已装好）</span><span>□ 5V/3A USB-C 电源</span><span>□ 网线</span>
+  </div>
+  <p>自备：路由器、一台电脑；手机可选。</p>
+
+  <h2><b>1</b>接线（全程不要通电）</h2>
+  <ol>
+    <li>SD 卡插进板子底下的卡槽（已经插好就不用动）。</li>
+    <li>摄像头排线：轻轻拉起接口卡扣，排线插到底，<strong>银色触点朝散热片，蓝色加强片朝外</strong>，再压下卡扣。以照片为准。</li>
+    <li>网线一头接板子，一头接路由器的 LAN 口。板子没有 Wi-Fi。</li>
+    <li>最后插电源，插 <strong>USB-C 口</strong>。别用 micro-USB 口供电，别接电脑的 USB 口。</li>
+  </ol>
+  <div class="photos">
+    <figure><div class="frame">贴照片：排线插好的样子<br>photo-ribbon.jpg<img src="photo-ribbon.jpg" alt="" onerror="this.remove()"></div><figcaption>摄像头排线</figcaption></figure>
+    <figure><div class="frame">贴照片：整板接好线<br>photo-board.jpg<img src="photo-board.jpg" alt="" onerror="this.remove()"></div><figcaption>整机接线</figcaption></figure>
+  </div>
+
+  <h2><b>2</b>找到它</h2>
+  <p>通电后等约 2 分钟。在路由器管理页面的设备列表里找上面的主机名，记下 IP 地址：______________</p>
+
+  <h2><b>3</b>登录</h2>
+  <p>电脑上打开终端（Windows 用 PowerShell），把 <code>IP</code> 换成刚才记下的地址。第一次会问是否继续，输入 <code>yes</code>；输密码时屏幕不显示是正常的。</p>
+  <pre>ssh catcam@IP
+cd ~/JetsonCatCam
+python3 -m catcam code</pre>
+  <p>浏览器打开 <code>http://IP:8080</code>，输入显示出来的访问口令。手机连同一个路由器也能打开。</p>
+  <p>登录后建议改掉密码：<code>passwd</code></p>
+</section>
+
+<section class="page">
+  <header><h1>使用须知</h1><span>请留着这张卡</span></header>
+
+  <div class="warn">
+    <strong>关机：先输入 <code>sudo shutdown -h now</code>，等半分钟再拔电。</strong><br>
+    运行中直接拔电可能损坏 SD 卡。插拔摄像头排线前一定要先断电。
+  </div>
+
+  <h2>出问题先看这里</h2>
+  <table>
+    <tr><th>现象</th><th>先做什么</th></tr>
+    <tr><th>网页打不开</th><td>刚通电等 2 分钟；去路由器确认 IP 没变；登录板子运行 <code>systemctl status catcam</code> 和 <code>journalctl -u catcam -n 60</code></td></tr>
+    <tr><th>没有画面</th><td>关机断电，重新插好排线再开机（摄像头只在开机时被识别）</td></tr>
+    <tr><th>板子自己重启</th><td>用套件里的电源和线；板子上别接其他 USB 设备</td></tr>
+    <tr><th>猫认不出来</th><td>网页"设置 → 检测诊断"看模型看到了什么；摄像头离猫近一点、从高处往下看</td></tr>
+  </table>
+
+  <h2>请注意</h2>
+  <ul>
+    <li>网页是没有加密的 HTTP：只在信得过的局域网里用，不要把 8080 端口映射到公网。</li>
+    <li>相机拍的是你家。照片和记录存在板子上，分享前想清楚；拍到别人要先征得同意。</li>
+    <li>这是学习套件，不是安防或看护产品：远处、背对镜头、快跑的猫会漏掉。</li>
+    <li>运行时散热片会发热，别盖住，别放在布料上。</li>
+    <li>这款开发板已经停产，系统停在 JetPack 4.6，不会再更新。</li>
+  </ul>
+
+  <h2>接下来学什么</h2>
+  <p>教程在板子的 <code>~/JetsonCatCam/docs/tutorial/</code>，在网页上看更方便：</p>
+  <p><code>https://github.com/kaienzhou/JetsonCatCam</code></p>
+  <p>从 <code>docs/tutorial/syllabus.md</code>（分级课程大纲）开始：每一级学什么、怎样算过关。</p>
+  <p>问题反馈：上面网址的 Issues 页，或 ______________________</p>
+
+  <h2>软件与许可</h2>
+  <p class="small">
+    预装的猫检测模型来自 Ultralytics YOLOv8n（AGPL-3.0）。本套件里的 JetsonCatCam 程序和这个模型作为整体按
+    <strong>AGPL-3.0</strong> 提供；程序自己的代码另外也按 MIT 提供。不提供任何担保。<br>
+    许可证全文、模型权重、对应源码和说明都在 SD 卡的 <code>~/licenses/</code> 和 <code>~/JetsonCatCam/</code> 里。
+    上游：<code>https://github.com/ultralytics/ultralytics</code><br>
+    系统：NVIDIA JetPack 4.6，适用 NVIDIA 的软件许可。
+  </p>
+</section>
+</body>
+</html>

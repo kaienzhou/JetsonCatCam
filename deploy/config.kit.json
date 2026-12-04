@@ -1,0 +1,15 @@
+{
+  "_note": "Factory settings for the kit card (docs/kit/master-card.md): Jetson Nano 2GB, Pi Camera V2 or NoIR V2 on CSI, YOLOv8n engines built on the board. Copy to config.json. Zones are empty: the learner draws their own in the web page.",
+  "port": 8080,
+  "data_dir": "data",
+  "auth": {"enabled": true, "code": ""},
+  "snapshots": {"enabled": true, "keep_days": 30, "max_mb": 500},
+  "samples": {"enabled": true, "keep": 300, "auto": {"enabled": false, "keep": 200, "every": 20}},
+  "debug": false,
+  "max_fps": 15,
+  "camera": {"source": "csi://0", "width": 1640, "height": 1232, "rate": 15, "rotate": 0, "sensor_mode": 3, "interpolation": 5, "display_width": 640, "exposure_ms": 8, "tnr": false},
+  "detector": {"type": "yolo", "engine": "models/yolov8n_768x1024.fp16.engine", "track_engine": "models/yolov8n_384x512.fp16.engine", "min_conf": 0.3, "max_fps": 4, "track_fps": 10},
+  "tracker": {"enter_frames": 5, "leave_seconds": 3.0, "lost_seconds": 5.0},
+  "notify": {"url": "", "zones": []},
+  "zones": []
+}

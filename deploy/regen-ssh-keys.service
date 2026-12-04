@@ -1,0 +1,11 @@
+[Unit]
+Description=Generate SSH host keys if this system has none (first boot of a copied card)
+Before=ssh.service
+ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=multi-user.target
