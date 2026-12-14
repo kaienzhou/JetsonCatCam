@@ -1,5 +1,59 @@
 # JetsonCatCam
 
+[English](#english) · [中文](#中文说明)
+
+## English
+
+A local AI cat camera for one fixed spot, running on a Jetson Nano 2GB. Nothing goes to the cloud: you watch it from a phone or computer browser.
+
+> The web app, the tutorial and the detailed documentation are in Chinese. This section is a summary.
+
+### What it does
+
+- Live view in the browser. Draw **zones** (sofa, food bowl, cat tree…) with your finger right on the picture; they apply as soon as you save.
+- Logs when the cat enters or leaves a zone, keeps a photo of each entry, and can send a push notification to your phone.
+- **History**: time spent in each zone per day, where the cat was through the day, photos of each appearance, CSV export.
+- Protected by an access code. It can be added to a phone's home screen like an app.
+- No training needed: it uses COCO-pretrained detectors, which include `cat` (jetson-inference `ssd-mobilenet-v2` by default, or the more accurate YOLOv8n with TensorRT). You can also [train a model on your own cat](docs/tutorial/05-train.md).
+
+### How far it is tested
+
+- On a real Nano 2GB: CSI camera capture, YOLOv8n TensorRT engines (about 40 / 72 / 122 ms per frame for 384×512 / 576×768 / 768×1024 inputs), and auto-start after a power cycle.
+- Distance is the main limit. In tests with cat photos pasted into room pictures, the first setup found a cat 3 m away in only about 30% of trials; a bigger engine plus zooming into the drawn zones raised this to 50–100% at 3–5 m. This has not been verified with a real cat beyond 3 m.
+- Not verified yet: push notifications against a real push service, and a training run on real footage of a real cat.
+
+### Quick start
+
+You need JetPack 4.6 (L4T R32.6/32.7, Python 3.6), the `L4T-R32.7.1` branch of [jetson-inference](https://github.com/dusty-nv/jetson-inference) with its Python bindings, a camera (Raspberry Pi Camera V2 / NoIR V2 on CSI, or USB) and a 5 V / 3 A power supply.
+
+```bash
+git clone https://github.com/kaienzhou/JetsonCatCam && cd JetsonCatCam
+cp config.example.json config.json    # set the camera and zones for your room
+python3 -m catcam --backend jetson
+```
+
+The first start builds the detector engine, which takes a few minutes (about 280 s on the board), and prints an access code (`python3 -m catcam code` shows it again). Then open `http://<jetson-ip>:8080`. The connection is plain HTTP, so use it only on a network you trust.
+
+No Jetson? The same web app runs on a PC with a simulated cat (OpenCV is needed for the picture):
+
+```bash
+cp config.example.json config.json
+python3 -m catcam --backend fake
+```
+
+### Documentation
+
+- [Tutorial](docs/tutorial/README.md) (Chinese): run it on a PC, use it on the board, how it works, train your own model and deploy it with TensorRT, with exercises and a [teacher guide](docs/tutorial/teacher-guide.md).
+- [Rockchip RK3588 route](docs/rockchip.md) (Chinese): the model conversion tools are ready; not yet run on real hardware.
+
+### License
+
+The code in this repository is MIT ([LICENSE](LICENSE)); it contains no model weights or engines. YOLOv8n comes from Ultralytics under AGPL-3.0 (a commercial license is available). A kit shipped with prebuilt engines is distributed as a whole under AGPL-3.0, with the license and corresponding source on its SD card (see the [master card checklist](docs/kit/master-card.md)). This is not legal advice.
+
+---
+
+## 中文说明
+
 固定机位的本地 AI 猫咪相机，跑在 Jetson Nano 2GB 上。不上云，手机浏览器直接看。
 
 - 手机或电脑浏览器里看实时画面，用手指直接在画面上**画区域**（沙发、食盆、猫爬架……），保存后马上生效
